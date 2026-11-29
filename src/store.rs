@@ -1,7 +1,7 @@
 //! Where each tool keeps its sessions, and how a reference resolves to one.
 //! `skills/session-reader/references/formats.md` records the layouts assumed here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,9 +14,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use crate::util::{
-    self, EXIT_AMBIGUOUS, EXIT_NOT_FOUND, ReaderError, Result, dedupe, display, env_or, epoch_time,
-    glob, home, json_lines, mtime, norm, one_line, parse_record, py_trim, str_field, truthy,
-    url_quote, url_unquote, warn,
+    self, EXIT_AMBIGUOUS, EXIT_NOT_FOUND, Identity, ReaderError, Result, dedupe, display, env_or,
+    epoch_time, glob, home, identity, is_file, json_lines, mtime, norm, one_line, parse_record,
+    py_trim, str_field, truthy, url_quote, url_unquote, warn,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -113,6 +113,8 @@ pub struct Session {
     pub note: String,
     /// Start of the first user message; matched like a name, shown only as a fallback title.
     pub preview: String,
+    /// Earlier working directories, matched by --cwd.
+    pub other_cwds: Vec<String>,
 }
 
 impl Session {
@@ -126,7 +128,14 @@ impl Session {
             updated: 0.0,
             note: String::new(),
             preview: String::new(),
+            other_cwds: Vec::new(),
         }
+    }
+
+    pub fn in_cwd(&self, wanted: &str) -> bool {
+        std::iter::once(&self.cwd)
+            .chain(&self.other_cwds)
+            .any(|cwd| cwd.to_lowercase().contains(wanted))
     }
 
     pub fn title(&self) -> &str {
@@ -199,7 +208,7 @@ pub fn format_table(sessions: &[Session]) -> String {
 
 /// Open read-only. Falls back to immutable mode, which a WAL database needs
 /// when its directory is not writable (sandboxes).
-fn open_db(path: &Path) -> Option<Connection> {
+fn open_db(path: &Path, report: bool) -> Option<Connection> {
     if !path.is_file() {
         return None;
     }
@@ -219,10 +228,12 @@ fn open_db(path: &Path) -> Option<Connection> {
             Err(error) => last = error.to_string(),
         }
     }
-    warn(&format!(
-        "cannot open {} ({last}); falling back to file scan",
-        path.display()
-    ));
+    if report {
+        warn(&format!(
+            "cannot open {} ({last}); falling back to file scan",
+            path.display()
+        ));
+    }
     None
 }
 
@@ -246,13 +257,30 @@ fn column_number(value: ValueRef<'_>) -> f64 {
 
 // ---- Claude Code
 
+const CLAUDE_TITLE_FILE: &str = "custom-title.json";
+
+fn claude_logs(id_prefix: &str) -> Vec<PathBuf> {
+    glob(
+        &claude_root().join("projects"),
+        &["*", &format!("{id_prefix}*.jsonl")],
+    )
+}
+
+fn claude_title_file(log: &Path) -> PathBuf {
+    log.with_extension("").join(CLAUDE_TITLE_FILE)
+}
+
+fn claude_desktop_records() -> Vec<PathBuf> {
+    glob(
+        &claude_desktop_root().join("claude-code-sessions"),
+        &["*", "*", "local_*.json"],
+    )
+}
+
 /// Desktop app sessions as (local_<uuid>, record with cliSessionId and title).
 fn claude_desktop_index() -> Vec<(String, Value)> {
     let mut index = Vec::new();
-    for path in glob(
-        &claude_desktop_root().join("claude-code-sessions"),
-        &["*", "*", "local_*.json"],
-    ) {
+    for path in claude_desktop_records() {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
@@ -274,6 +302,7 @@ fn claude_desktop_index() -> Vec<(String, Value)> {
     index
 }
 
+#[derive(Default)]
 struct ClaudeMeta {
     custom_title: String,
     ai_title: String,
@@ -304,13 +333,7 @@ fn claude_meta(path: &Path) -> std::io::Result<ClaudeMeta> {
     let mut tail = Vec::new();
     file.read_to_end(&mut tail)?;
 
-    let mut meta = ClaudeMeta {
-        custom_title: String::new(),
-        ai_title: String::new(),
-        agent_name: String::new(),
-        cwd: String::new(),
-        preview: String::new(),
-    };
+    let mut meta = ClaudeMeta::default();
     for (is_head, chunk) in [(true, &head), (false, &tail)] {
         for raw in chunk.split(|byte| *byte == b'\n') {
             if contains(raw, b"-title\"") || contains(raw, b"\"agent-name\"") {
@@ -352,8 +375,7 @@ fn claude_meta(path: &Path) -> std::io::Result<ClaudeMeta> {
             }
         }
     }
-    let sidecar = path.with_extension("").join("custom-title.json");
-    if let Ok(text) = fs::read_to_string(sidecar)
+    if let Ok(text) = fs::read_to_string(claude_title_file(path))
         && let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&text)
     {
         let value = str_field(&record, "customTitle");
@@ -375,18 +397,17 @@ fn claude_sessions(id_prefix: &str, desktop: &[(String, Value)]) -> Vec<Session>
             by_cli.insert(cli_id, (local_id, record));
         }
     }
-    let pattern = format!("{id_prefix}*.jsonl");
     let mut sessions = Vec::new();
-    for path in glob(&claude_root().join("projects"), &["*", &pattern]) {
+    for path in claude_logs(id_prefix) {
         let Some(sid) = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
         else {
             continue;
         };
-        let Ok(meta) = claude_meta(&path) else {
-            continue;
-        };
+        // An unreadable file is still a session: reporting it lets the read
+        // fail with the real reason.
+        let meta = claude_meta(&path).unwrap_or_default();
         let (local_id, record) = by_cli
             .get(sid.as_str())
             .copied()
@@ -405,11 +426,11 @@ fn claude_sessions(id_prefix: &str, desktop: &[(String, Value)]) -> Vec<Session>
             meta.ai_title,
             meta.agent_name,
         ]);
-        session.cwd = if meta.cwd.is_empty() {
-            record_text("cwd")
-        } else {
-            meta.cwd
-        };
+        // The transcript starts in the folder the session began in; the app
+        // records where it is now.
+        let mut cwds = dedupe([record_text("cwd"), meta.cwd, record_text("originCwd")]).into_iter();
+        session.cwd = cwds.next().unwrap_or_default();
+        session.other_cwds = cwds.collect();
         session.updated = mtime(&path);
         session.note = local_id.to_string();
         session.preview = meta.preview;
@@ -451,91 +472,173 @@ fn claude_by_desktop_id(local_id: &str) -> Result<Vec<Session>> {
 
 // ---- Codex
 
-fn codex_db() -> Option<Connection> {
+fn codex_indexes() -> Vec<PathBuf> {
+    glob(&codex_root(), &["state_*.sqlite"])
+}
+
+fn codex_names_file() -> PathBuf {
+    codex_root().join("session_index.jsonl")
+}
+
+fn codex_db(report: bool) -> Option<Connection> {
     static NAME_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"state_(\d+)\.sqlite$").unwrap());
-    glob(&codex_root(), &["state_*.sqlite"])
+    codex_indexes()
         .into_iter()
         .filter_map(|path| {
             let version = NAME_RE.captures(&display(&path))?[1].parse::<u64>().ok()?;
             Some((version, path))
         })
         .max_by_key(|(version, _)| *version)
-        .and_then(|(_, path)| open_db(&path))
+        .and_then(|(_, path)| open_db(&path, report))
 }
 
-/// The index keeps the original .jsonl path even after the file has been
-/// compressed to .jsonl.zst or archived, so probe the variants.
-pub fn codex_locate(sid: &str, recorded: &str) -> String {
-    if !recorded.is_empty() {
-        let mut candidates = vec![recorded.to_string(), format!("{recorded}.zst")];
-        if let Some(plain) = recorded.strip_suffix(".zst") {
-            candidates.push(plain.to_string());
-        }
-        if let Some(found) = candidates
-            .into_iter()
-            .find(|path| Path::new(path).is_file())
-        {
-            return found;
-        }
-    }
+fn codex_rollout_folders(name: &str) -> [(PathBuf, Vec<&str>); 2] {
     let root = codex_root();
-    let name = format!("rollout-*-{sid}.jsonl*");
-    for (base, segments) in [
-        (root.join("sessions"), vec!["*", "*", "*", name.as_str()]),
-        (root.join("archived_sessions"), vec![name.as_str()]),
-    ] {
-        let mut hits: Vec<String> = glob(&base, &segments)
-            .iter()
-            .map(|path| display(path))
-            .collect();
-        hits.sort();
-        if let Some(first) = hits.into_iter().next() {
-            return first;
+    [
+        (root.join("sessions"), vec!["*", "*", "*", name]),
+        (root.join("archived_sessions"), vec![name]),
+    ]
+}
+
+/// Id of a conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThreadId(String);
+
+/// Id of one rollout file. A thread has several once it has been edited.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LogId(String);
+
+impl ThreadId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl LogId {
+    pub fn parse(text: &str) -> Option<Self> {
+        UUID_FULL_RE
+            .is_match(text)
+            .then(|| Self(text.to_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The ids in a rollout's name. A thread's first log is named after the
+/// thread; a log that continues or replaces it is `<thread id>_<log id>`.
+pub fn codex_log_ids(path: &Path) -> Option<(ThreadId, LogId)> {
+    let name = path.file_name()?.to_string_lossy();
+    let mut ids = UUID_RE
+        .find_iter(&name)
+        .map(|id| id.as_str().to_lowercase());
+    let thread = ids.next()?;
+    let log = ids.last().unwrap_or_else(|| thread.clone());
+    Some((ThreadId(thread), LogId(log)))
+}
+
+struct Rollout {
+    thread: ThreadId,
+    log: LogId,
+    path: PathBuf,
+}
+
+/// Rollout files whose name matches, in name order (which starts with the
+/// time), so a thread's newest log comes last. Of one log's two forms, the
+/// uncompressed is complete even while the other is being written.
+fn codex_rollouts(name: &str) -> Vec<Rollout> {
+    let mut found: BTreeMap<String, Rollout> = BTreeMap::new();
+    for (base, segments) in codex_rollout_folders(name) {
+        for path in glob(&base, &segments) {
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stem = file_name.strip_suffix(".zst").unwrap_or(&file_name);
+            let Some((thread, log)) = codex_log_ids(&path).filter(|_| stem.ends_with(".jsonl"))
+            else {
+                continue;
+            };
+            let rank = |path: &Path| (display(path).ends_with(".zst"), display(path));
+            if found
+                .get(stem)
+                .is_none_or(|known| rank(&path) < rank(&known.path))
+            {
+                found.insert(stem.to_string(), Rollout { thread, log, path });
+            }
         }
     }
-    String::new()
+    found.into_values().collect()
+}
+
+/// Path of the log with this id (of this thread), wherever it is now.
+pub fn codex_find_log(id: &LogId, thread: Option<&ThreadId>) -> Option<PathBuf> {
+    codex_rollouts(&format!("rollout-*{}.jsonl*", id.as_str()))
+        .into_iter()
+        .find(|rollout| rollout.log == *id && thread.is_none_or(|thread| rollout.thread == *thread))
+        .map(|rollout| rollout.path)
+}
+
+/// The names a recorded log may have now: the index keeps the original .jsonl
+/// path even after the file has been compressed to .jsonl.zst.
+fn codex_forms(recorded: &str) -> Vec<PathBuf> {
+    if recorded.is_empty() {
+        return Vec::new();
+    }
+    let mut forms = vec![recorded.into(), format!("{recorded}.zst").into()];
+    forms.extend(recorded.strip_suffix(".zst").map(PathBuf::from));
+    forms
+}
+
+/// Where a thread's log is. The recorded path may be out of date, as the file
+/// can have been compressed or archived since. It also says which of a
+/// thread's logs is current: another one is not a substitute.
+pub fn codex_locate(sid: &str, recorded: &str) -> String {
+    if let Some(found) = codex_forms(recorded).iter().find(|path| is_file(path)) {
+        return display(found);
+    }
+    let found = match codex_log_ids(Path::new(recorded)) {
+        Some((thread, log)) => codex_find_log(&log, Some(&thread)),
+        None => codex_rollouts(&format!("rollout-*-{sid}*"))
+            .into_iter()
+            .rfind(|rollout| rollout.thread.as_str() == sid)
+            .map(|rollout| rollout.path),
+    };
+    found.map(|path| display(&path)).unwrap_or_default()
 }
 
 fn codex_from_files(id_prefix: &str) -> Vec<Session> {
-    let root = codex_root();
     let mut names: HashMap<String, String> = HashMap::new();
-    let index = root.join("session_index.jsonl");
+    let index = codex_names_file();
     if index.is_file()
         && let Ok(records) = json_lines(&index)
     {
-        for record in records {
+        // Names are optional, so an unreadable index is not an error.
+        for record in records.map_while(Result::ok) {
             let (id, name) = (str_field(&record, "id"), str_field(&record, "thread_name"));
             if !id.is_empty() && !name.is_empty() {
                 names.insert(id.to_string(), name.to_string());
             }
         }
     }
-    let name = format!("rollout-*-{id_prefix}*.jsonl*");
-    let mut sessions = Vec::new();
-    for (base, segments) in [
-        (root.join("sessions"), vec!["*", "*", "*", name.as_str()]),
-        (root.join("archived_sessions"), vec![name.as_str()]),
-    ] {
-        for path in glob(&base, &segments) {
-            let file_name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let Some(sid) = UUID_RE
-                .find_iter(&file_name)
-                .last()
-                .map(|found| found.as_str().to_lowercase())
-            else {
-                continue;
-            };
+    let wanted = id_prefix.to_lowercase();
+    let mut newest: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for rollout in codex_rollouts(&format!("rollout-*-{id_prefix}*")) {
+        if rollout.thread.as_str().starts_with(&wanted) {
+            newest.insert(rollout.thread.0, rollout.path);
+        }
+    }
+    newest
+        .into_iter()
+        .map(|(sid, path)| {
             let mut session = Session::new(Tool::Codex, sid.clone(), display(&path));
             session.names = dedupe(names.get(&sid).cloned());
             session.updated = mtime(&path);
-            sessions.push(session);
-        }
-    }
-    sessions
+            session
+        })
+        .collect()
 }
 
 fn codex_query(
@@ -616,11 +719,22 @@ fn codex_query(
 }
 
 fn codex_sessions(id_prefix: &str, include_subagents: bool) -> Vec<Session> {
-    let Some(con) = codex_db() else {
+    let Some(con) = codex_db(true) else {
         return codex_from_files(id_prefix);
     };
     match codex_query(&con, id_prefix, include_subagents) {
-        Ok(sessions) => sessions,
+        Ok(mut sessions) => {
+            if !id_prefix.is_empty() {
+                // Threads the index has not caught up with still count, or a
+                // prefix could look unique when it is not.
+                let unindexed: Vec<Session> = codex_from_files(id_prefix)
+                    .into_iter()
+                    .filter(|found| sessions.iter().all(|session| session.id != found.id))
+                    .collect();
+                sessions.extend(unindexed);
+            }
+            sessions
+        }
         Err(error) => {
             warn(&format!(
                 "Codex index query failed ({error}); falling back to file scan"
@@ -676,10 +790,27 @@ fn pbtxt_title(path: &Path) -> String {
     String::from_utf8_lossy(&raw).into_owned()
 }
 
-fn antigravity_summaries(root: &Path) -> (HashMap<String, String>, HashMap<String, String>) {
+fn antigravity_summaries_file() -> PathBuf {
+    antigravity_root().join("conversation_summaries.db")
+}
+
+fn antigravity_folders(id_prefix: &str) -> Vec<PathBuf> {
+    glob(
+        &antigravity_root().join("brain"),
+        &[&format!("{id_prefix}*")],
+    )
+}
+
+/// transcript.jsonl is the same log with long fields truncated.
+fn antigravity_logs(folder: &Path) -> [PathBuf; 2] {
+    ["transcript_full.jsonl", "transcript.jsonl"]
+        .map(|name| folder.join(".system_generated").join("logs").join(name))
+}
+
+fn antigravity_summaries() -> (HashMap<String, String>, HashMap<String, String>) {
     static URI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"file://[^\s",\]]+"#).unwrap());
     let (mut titles, mut workspaces) = (HashMap::new(), HashMap::new());
-    let Some(con) = open_db(&root.join("conversation_summaries.db")) else {
+    let Some(con) = open_db(&antigravity_summaries_file(), true) else {
         return (titles, workspaces);
     };
     let mut read = || -> rusqlite::Result<()> {
@@ -706,21 +837,18 @@ fn antigravity_summaries(root: &Path) -> (HashMap<String, String>, HashMap<Strin
 
 fn antigravity_sessions(id_prefix: &str) -> Vec<Session> {
     let root = antigravity_root();
-    let (titles, workspaces) = antigravity_summaries(&root);
+    let (titles, workspaces) = antigravity_summaries();
     let mut sessions = Vec::new();
-    for folder in glob(&root.join("brain"), &[&format!("{id_prefix}*")]) {
+    for folder in antigravity_folders(id_prefix) {
         let Some(cid) = folder
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
         else {
             continue;
         };
-        let logs = folder.join(".system_generated").join("logs");
-        // transcript.jsonl is the same log with long fields truncated.
-        let Some(path) = ["transcript_full.jsonl", "transcript.jsonl"]
-            .iter()
-            .map(|name| logs.join(name))
-            .find(|path| path.is_file())
+        let Some(path) = antigravity_logs(&folder)
+            .into_iter()
+            .find(|path| is_file(path))
         else {
             continue;
         };
@@ -735,6 +863,110 @@ fn antigravity_sessions(id_prefix: &str) -> Vec<Session> {
         sessions.push(session);
     }
     sessions
+}
+
+// ---- What --out must not replace
+
+/// (root, path) of the files read above, found by the same searches.
+fn store_files() -> Vec<(PathBuf, PathBuf)> {
+    let mut files = Vec::new();
+    let mut add = |root: PathBuf, paths: Vec<PathBuf>| {
+        files.extend(paths.into_iter().map(|path| (root.clone(), path)));
+    };
+    let logs = claude_logs("");
+    // Also tells where the session's own folder is, title or not.
+    add(
+        claude_root(),
+        logs.iter().map(|log| claude_title_file(log)).collect(),
+    );
+    add(claude_root(), logs);
+    let subagents = ["projects", "*", "*", "subagents", "*.jsonl"];
+    add(claude_root(), glob(&claude_root(), &subagents));
+    add(claude_desktop_root(), claude_desktop_records());
+    for (base, segments) in codex_rollout_folders("rollout-*.jsonl*") {
+        add(codex_root(), glob(&base, &segments));
+    }
+    for recorded in codex_recorded() {
+        add(codex_root(), codex_forms(&recorded));
+    }
+    add(codex_root(), codex_indexes());
+    add(codex_root(), vec![codex_names_file()]);
+    for folder in antigravity_folders("") {
+        add(antigravity_root(), antigravity_logs(&folder).to_vec());
+    }
+    add(
+        antigravity_root(),
+        glob(&antigravity_root(), &["annotations", "*.pbtxt"]),
+    );
+    add(antigravity_root(), vec![antigravity_summaries_file()]);
+    files
+}
+
+/// Every rollout path in the index, which can be outside Codex's folder.
+fn codex_recorded() -> Vec<String> {
+    let read = |con: Connection| -> rusqlite::Result<Vec<String>> {
+        let mut statement = con.prepare("select rollout_path from threads")?;
+        let mut rows = statement.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            paths.push(column_text(row.get_ref(0)?));
+        }
+        Ok(paths)
+    };
+    codex_db(false)
+        .and_then(|con| read(con).ok())
+        .unwrap_or_default()
+}
+
+/// The places --out must not write in: the tools' folders, and wherever their
+/// files are when a link or the index leads elsewhere. A link that leads to
+/// none of them protects nothing: a conversation's own files can link to any
+/// folder.
+pub fn places() -> HashSet<Identity> {
+    let roots = [
+        claude_root(),
+        claude_desktop_root(),
+        codex_root(),
+        antigravity_root(),
+    ];
+    let mut places: HashSet<Identity> = roots.iter().filter_map(|root| identity(root)).collect();
+    let mut seen = HashSet::new();
+    for (root, path) in store_files() {
+        let exists = is_file(&path);
+        if !path.starts_with(&root) {
+            if exists {
+                places.extend(identity(&path));
+            }
+            continue;
+        }
+        // A title may be missing, but not the folder it would be in.
+        if !exists && !path.ends_with(CLAUDE_TITLE_FILE) {
+            continue;
+        }
+        for part in path.ancestors().take_while(|part| *part != root) {
+            if !seen.insert(part.to_path_buf()) {
+                break;
+            }
+            if part.is_symlink() {
+                places.extend(identity(part));
+            }
+        }
+    }
+    for database in codex_indexes()
+        .into_iter()
+        .chain([antigravity_summaries_file()])
+    {
+        let Ok(real) = fs::canonicalize(database) else {
+            continue;
+        };
+        // SQLite's, beside the file itself.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut companion = real.clone().into_os_string();
+            companion.push(suffix);
+            places.extend(identity(Path::new(&companion)));
+        }
+    }
+    places
 }
 
 // ---- Resolution
@@ -755,6 +987,7 @@ pub fn all_sessions(tools: &[Tool], id_prefix: &str, include_subagents: bool) ->
 
 fn sniff_tool(path: &Path) -> Result<Tool> {
     for (count, record) in json_lines(path)?.enumerate() {
+        let record = record?;
         if record.contains_key("step_index") {
             return Ok(Tool::Antigravity);
         }
@@ -795,7 +1028,7 @@ pub fn resolve(
     let mut tools: Vec<Tool> = tool.map_or_else(|| Tool::ALL.to_vec(), |tool| vec![tool]);
 
     let expanded = util::expand_user(&reference);
-    if expanded.is_file() {
+    if is_file(&expanded) {
         let file_name = expanded
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -810,10 +1043,13 @@ pub fn resolve(
         };
         let mut session = Session::new(tool, sid, display(&expanded));
         session.updated = mtime(&expanded);
+        if tool == Tool::Codex
+            && let Some((thread, _)) = codex_log_ids(&expanded)
+        {
+            session.id = thread.0;
+        }
         if tool == Tool::Claude && file_name.ends_with(".jsonl") {
-            let meta = claude_meta(&expanded).map_err(|error| {
-                ReaderError::new(format!("cannot read {}: {error}", expanded.display()))
-            })?;
+            let meta = claude_meta(&expanded).map_err(|_| util::unreadable(&expanded))?;
             session.names = dedupe([meta.custom_title, meta.ai_title, meta.agent_name]);
             session.cwd = meta.cwd;
             session.preview = meta.preview;
@@ -878,6 +1114,9 @@ pub fn resolve_one(
 ) -> Result<Session> {
     let (mut sessions, how) = resolve(reference, tool, include_subagents)?;
     if sessions.is_empty() {
+        if let Some(error) = util::unreadable_folder(0) {
+            return Err(error);
+        }
         return Err(ReaderError::with_code(
             format!(
                 "no session matches \"{reference}\". Try `list --query <part of the name>`, or pass --tool."
@@ -899,8 +1138,12 @@ pub fn resolve_one(
     }
     let mut session = sessions.remove(0);
     if session.tool == Tool::Codex {
+        let mark = util::unreadable_count();
         let located = codex_locate(&session.id, &session.path);
         if located.is_empty() {
+            if let Some(error) = util::unreadable_folder(mark) {
+                return Err(error);
+            }
             return Err(ReaderError::with_code(
                 format!(
                     "Codex thread {} is indexed but its rollout file is missing",

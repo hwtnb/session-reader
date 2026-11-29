@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import argparse
 import calendar
-import glob
+import contextlib
+import errno
 import io
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,7 @@ EXIT_ERROR, EXIT_AMBIGUOUS, EXIT_NOT_FOUND = 1, 2, 3
 DETAIL_LEVEL = {"dialogue": 0, "tools": 1, "full": 2}
 RESULT_EXCERPT = 600
 CALL_SUMMARY = 200
+VERSION = "0.1.0"  # keep in step with Cargo.toml
 INLINE_LIMIT = 20000
 INDEX_EDGE = 40  # index entries printed from each end of a very long session
 
@@ -49,8 +52,22 @@ class ReaderError(Exception):
         self.code = code
 
 
+def write(stream, text):
+    """Write a text at once and return the error, if any."""
+    try:
+        print(text, end="", file=stream, flush=True)
+    except OSError as exc:
+        # Otherwise Python tries once more, and complains, when it exits.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        return exc
+
+
+def complain(message):
+    write(sys.stderr, message + "\n")
+
+
 def warn(message):
-    print("session-reader: " + message, file=sys.stderr)
+    complain("session-reader: " + message)
 
 
 # --------------------------------------------------------------------------
@@ -87,47 +104,158 @@ def antigravity_root():
 # Low-level helpers
 
 
+def damaged(path):
+    return ReaderError("cannot decompress %s; the file may be damaged" % path)
+
+
+UNREADABLE = []  # folders a search could not enter; turns "not found" into an error
+
+
+def is_file(path):
+    """os.path.isfile, except that a folder that may not be entered is remembered."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except PermissionError:
+        UNREADABLE.append(os.path.dirname(path))
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def identity(path):
+    """What two paths of one file have in common, hard links included."""
+    try:
+        found = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return found.st_dev, found.st_ino
+
+
+def wildcard(pattern, name):
+    """fnmatch restricted to `*`. As in a shell, a leading dot must be matched
+    by a literal dot in the pattern."""
+    if name.startswith(".") and not pattern.startswith("."):
+        return False
+    first, *parts = pattern.split("*")
+    if not name.startswith(first):
+        return False
+    rest = name[len(first):]
+    if not parts:
+        return not rest
+    last = parts.pop()
+    for part in parts:
+        found = rest.find(part)
+        if found < 0:
+            return False
+        rest = rest[found + len(part):]
+    return rest.endswith(last)
+
+
+def glob_paths(base, segments):
+    """Paths under `base` whose components match `segments` in turn. Unlike
+    glob.glob, a folder that may not be listed is remembered, not ignored."""
+    if not segments:
+        return [base]
+    segment, rest = segments[0], segments[1:]
+    if "*" not in segment:
+        path = os.path.join(base, segment)
+        return glob_paths(path, rest) if os.path.lexists(path) else []
+    try:
+        names = os.listdir(base)
+    except PermissionError:
+        UNREADABLE.append(base)
+        return []
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        if wildcard(segment, name):
+            found.extend(glob_paths(os.path.join(base, name), rest))
+    return found
+
+
+def is_link(path):
+    """Whether a path is a symlink or, on Windows, a junction."""
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return os.path.islink(path) or tag == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+
+
+def unpack_frames(path, new_decompressor):
+    """Decompress every frame of a .zst file. Each must be complete: a file
+    cut short can end in the middle of one."""
+    with open(path, "rb") as handle:
+        rest = handle.read()
+    out = []
+    try:
+        while rest or not out:
+            frame = new_decompressor()
+            out.append(frame.decompress(rest))
+            if not frame.eof:
+                raise damaged(path)
+            rest = frame.unused_data
+    except ReaderError:
+        raise
+    except Exception:  # the decompressor's own error types
+        raise damaged(path)
+    return b"".join(out)
+
+
 def open_text(path):
     """Open a transcript for line iteration, decompressing .zst when needed."""
     if not path.endswith(".zst"):
         return open(path, "r", encoding="utf-8", errors="replace")
+    new_decompressor = None
     try:
         from compression import zstd  # Python 3.14+
 
-        return zstd.open(path, "rt", encoding="utf-8", errors="replace")
+        new_decompressor = zstd.ZstdDecompressor
     except ImportError:
-        pass
-    try:
-        import zstandard
+        try:
+            import zstandard
 
-        raw = zstandard.ZstdDecompressor().stream_reader(open(path, "rb"))
-        return io.TextIOWrapper(io.BufferedReader(raw), encoding="utf-8", errors="replace")
-    except ImportError:
-        pass
+            # Older versions cannot tell a complete frame from a cut one.
+            if hasattr(zstandard.ZstdDecompressor().decompressobj(), "unused_data"):
+                new_decompressor = zstandard.ZstdDecompressor().decompressobj
+        except ImportError:
+            pass
     exe = shutil.which("zstd")
-    if exe:
-        proc = subprocess.Popen([exe, "-dc", path], stdout=subprocess.PIPE)
-        return io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace")
-    raise ReaderError(
-        "%s is zstd-compressed; reading it needs Python 3.14+, the zstandard module, "
-        "or the zstd command on PATH" % path
-    )
+    if new_decompressor:
+        data = unpack_frames(path, new_decompressor)
+    elif exe:
+        # Read to the end before using any of it: a damaged file fails only at the end.
+        done = subprocess.run([exe, "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if done.returncode != 0:
+            raise damaged(path)
+        data = done.stdout
+    else:
+        raise ReaderError(
+            "%s is zstd-compressed; reading it needs Python 3.14+, the zstandard module, "
+            "or the zstd command on PATH" % path
+        )
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
 
 
-def open_db(path):
+def open_db(path, quiet=False):
     """Open SQLite read-only. Falls back to immutable mode, which a WAL database
     needs when its directory is not writable (sandboxes)."""
     if not os.path.isfile(path):
         return None
     last = None
     for mode in ("mode=ro", "immutable=1"):
+        con = None
         try:
             con = sqlite3.connect("file:%s?%s" % (urllib.parse.quote(path), mode), uri=True, timeout=2)
             con.execute("select count(*) from sqlite_master").fetchone()
             return con
         except sqlite3.Error as exc:
             last = exc
-    warn("cannot open %s (%s); falling back to file scan" % (path, last))
+            if con is not None:
+                con.close()
+    if not quiet:
+        warn("cannot open %s (%s); falling back to file scan" % (path, last))
     return None
 
 
@@ -160,7 +288,15 @@ def load_record(line):
 
 def iter_json_lines(path):
     with open_text(path) as handle:
-        for line in handle:
+        lines = iter(handle)
+        while True:
+            try:
+                line = next(lines)
+            except StopIteration:
+                return
+            except OSError as exc:
+                exc.filename = exc.filename or path
+                raise
             line = line.strip()
             if not line:
                 continue
@@ -170,7 +306,13 @@ def iter_json_lines(path):
 
 
 def norm(text):
-    return " ".join(unicodedata.normalize("NFKC", text or "").casefold().split())
+    """Key for name comparison: NFKC, full case folding, single spaces."""
+    # Lower, upper, lower folds case fully (ß, ẞ and SS all meet) with only
+    # what the Rust port has too. It would also merge the dotless ı with i,
+    # and lower() makes the sigma that ends a word a different one.
+    parts = unicodedata.normalize("NFKC", text or "").split("ı")
+    folded = "ı".join(part.lower().upper().lower() for part in parts)
+    return " ".join(folded.replace("ς", "σ").split())
 
 
 def one_line(text, limit):
@@ -217,6 +359,10 @@ class Session:
     updated: float = 0.0
     note: str = ""
     preview: str = ""  # start of the first user message; matched like a name, shown only as a fallback title
+    other_cwds: list = field(default_factory=list)  # earlier working directories, matched by --cwd
+
+    def in_cwd(self, wanted):
+        return any(wanted in cwd.lower() for cwd in [self.cwd] + self.other_cwds)
 
     @property
     def title(self):
@@ -242,11 +388,25 @@ class Session:
 # ---- Claude Code
 
 
+CLAUDE_TITLE_FILE = "custom-title.json"
+
+
+def claude_logs(id_prefix=""):
+    return glob_paths(os.path.join(claude_root(), "projects"), ["*", (id_prefix or "") + "*.jsonl"])
+
+
+def claude_title_file(log):
+    return os.path.join(log[:-6], CLAUDE_TITLE_FILE)
+
+
+def claude_desktop_records():
+    return glob_paths(os.path.join(claude_desktop_root(), "claude-code-sessions"), ["*", "*", "local_*.json"])
+
+
 def claude_desktop_index():
     """Desktop app sessions: local_<uuid> -> record with cliSessionId and title."""
     index = {}
-    pattern = os.path.join(claude_desktop_root(), "claude-code-sessions", "*", "*", "local_*.json")
-    for path in glob.glob(pattern):
+    for path in claude_desktop_records():
         try:
             with open(path, encoding="utf-8") as handle:
                 record = json.load(handle)
@@ -293,7 +453,7 @@ def _claude_meta(path):
                     and not content.startswith("<")
                 ):
                     preview = one_line(REMINDER_RE.sub("", content), 100)
-    sidecar = os.path.join(path[:-6], "custom-title.json")
+    sidecar = claude_title_file(path)
     if os.path.isfile(sidecar):
         try:
             with open(sidecar, encoding="utf-8") as handle:
@@ -309,19 +469,24 @@ def claude_sessions(id_prefix="", desktop=None):
     for local_id, record in desktop.items():
         if record.get("cliSessionId"):
             by_cli[record["cliSessionId"]] = (local_id, record)
-    pattern = os.path.join(claude_root(), "projects", "*", (id_prefix or "") + "*.jsonl")
     sessions = []
-    for path in glob.glob(pattern):
+    for path in claude_logs(id_prefix):
         sid = os.path.basename(path)[:-6]
         try:
             titles, cwd, preview = _claude_meta(path)
+        except OSError:
+            # Still a session: reporting it lets the read fail with the real reason.
+            titles, cwd, preview = {"custom-title": "", "ai-title": "", "agent-name": ""}, "", ""
+        try:
             updated = os.path.getmtime(path)
         except OSError:
-            continue
+            updated = 0.0
         local_id, record = by_cli.get(sid, ("", {}))
         names = dedupe([titles["custom-title"], record.get("title"), titles["ai-title"], titles["agent-name"]])
+        # The transcript starts in the folder the session began in; the app records where it is now.
+        cwds = dedupe([record.get("cwd"), cwd, record.get("originCwd")])
         sessions.append(
-            Session("claude", sid, path, names, cwd or record.get("cwd") or "", updated, local_id, preview)
+            Session("claude", sid, path, names, cwds[0] if cwds else "", updated, local_id, preview, cwds[1:])
         )
     return sessions
 
@@ -345,55 +510,101 @@ def claude_by_desktop_id(local_id):
 # ---- Codex
 
 
-def _codex_db():
+def codex_indexes():
+    return glob_paths(codex_root(), ["state_*.sqlite"])
+
+
+def codex_names_file():
+    return os.path.join(codex_root(), "session_index.jsonl")
+
+
+def _codex_db(quiet=False):
     best, best_version = None, -1
-    for path in glob.glob(os.path.join(codex_root(), "state_*.sqlite")):
+    for path in codex_indexes():
         match = re.search(r"state_(\d+)\.sqlite$", path)
         if match and int(match.group(1)) > best_version:
             best, best_version = path, int(match.group(1))
-    return open_db(best) if best else None
+    return open_db(best, quiet) if best else None
 
 
-def codex_locate(sid, recorded=""):
-    """The index keeps the original .jsonl path even after the file has been
-    compressed to .jsonl.zst or archived, so probe the variants."""
-    candidates = []
-    if recorded:
-        candidates += [recorded, recorded + ".zst"]
-        if recorded.endswith(".zst"):
-            candidates.append(recorded[:-4])
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+def codex_rollout_folders(name):
     root = codex_root()
-    name = "rollout-*-%s.jsonl*" % sid
-    for pattern in (os.path.join(root, "sessions", "*", "*", "*", name), os.path.join(root, "archived_sessions", name)):
-        hits = sorted(glob.glob(pattern))
-        if hits:
-            return hits[0]
+    return (
+        (os.path.join(root, "sessions"), ["*", "*", "*", name]),
+        (os.path.join(root, "archived_sessions"), [name]),
+    )
+
+
+def codex_log_ids(path):
+    """(thread id, log id) of a rollout. A thread's first log is named after
+    the thread; a log that continues or replaces it is <thread id>_<log id>."""
+    ids = [found.lower() for found in UUID_RE.findall(os.path.basename(path))]
+    return (ids[0], ids[-1]) if ids else ("", "")
+
+
+def _codex_rollouts(name):
+    """Rollout files whose name matches, in name order (which starts with the
+    time), so a thread's newest log comes last. Of one log's two forms, the
+    uncompressed is complete even while the other is being written."""
+    found = {}
+    for base, segments in codex_rollout_folders(name):
+        for path in glob_paths(base, segments):
+            stem = re.sub(r"\.zst$", "", os.path.basename(path))
+            if stem.endswith(".jsonl") and codex_log_ids(path)[0]:
+                found[stem] = min(path, found.get(stem, path), key=lambda p: (p.endswith(".zst"), p))
+    return [found[stem] for stem in sorted(found)]
+
+
+def codex_find_log(log_id, thread_id=""):
+    """Path of the log with this id (of this thread), wherever it is now."""
+    for path in _codex_rollouts("rollout-*%s.jsonl*" % log_id):
+        thread, log = codex_log_ids(path)
+        if log == log_id and thread_id in ("", thread):
+            return path
     return ""
 
 
+def codex_forms(recorded):
+    """The names a recorded log may have now: the index keeps the original
+    .jsonl path even after the file has been compressed to .jsonl.zst."""
+    if not recorded:
+        return []
+    return [recorded, recorded + ".zst"] + ([recorded[:-4]] if recorded.endswith(".zst") else [])
+
+
+def codex_locate(sid, recorded=""):
+    """Where a thread's log is. The recorded path may be out of date, as the
+    file can have been compressed or archived since. It also says which of a
+    thread's logs is current: another one is not a substitute."""
+    for path in codex_forms(recorded):
+        if is_file(path):
+            return path
+    thread_id, log_id = codex_log_ids(recorded)
+    if log_id:
+        return codex_find_log(log_id, thread_id)
+    logs = [path for path in _codex_rollouts("rollout-*-%s*" % sid) if codex_log_ids(path)[0] == sid]
+    return logs[-1] if logs else ""
+
+
 def _codex_from_files(id_prefix):
-    root = codex_root()
     names = {}
-    index = os.path.join(root, "session_index.jsonl")
+    index = codex_names_file()
     if os.path.isfile(index):
-        for record in iter_json_lines(index):
-            if record.get("id") and record.get("thread_name"):
-                names[record["id"]] = record["thread_name"]
-    name = "rollout-*-%s*.jsonl*" % (id_prefix or "")
-    sessions = []
-    for pattern in (os.path.join(root, "sessions", "*", "*", "*", name), os.path.join(root, "archived_sessions", name)):
-        for path in glob.glob(pattern):
-            ids = UUID_RE.findall(os.path.basename(path))
-            if not ids:
-                continue
-            sid = ids[-1].lower()
-            sessions.append(
-                Session("codex", sid, path, dedupe([names.get(sid)]), "", os.path.getmtime(path))
-            )
-    return sessions
+        try:
+            for record in iter_json_lines(index):
+                if record.get("id") and record.get("thread_name"):
+                    names[record["id"]] = record["thread_name"]
+        except OSError:
+            pass  # names are optional
+    newest = {}
+    for path in _codex_rollouts("rollout-*-%s*" % (id_prefix or "")):
+        sid = codex_log_ids(path)[0]
+        if sid.startswith((id_prefix or "").lower()):
+            newest[sid] = path
+    return [
+        Session("codex", sid, path, dedupe([names.get(sid)]), "", os.path.getmtime(path))
+        for sid, path in newest.items()
+    ]
 
 
 def codex_sessions(id_prefix="", include_subagents=False):
@@ -439,6 +650,11 @@ def codex_sessions(id_prefix="", include_subagents=False):
         sessions.append(
             Session("codex", sid, rollout or "", names, cwd or "", float(updated or 0), ", ".join(notes), preview)
         )
+    if id_prefix:
+        # Threads the index has not caught up with still count, or a prefix
+        # could look unique when it is not.
+        indexed = {session.id for session in sessions}
+        sessions += [found for found in _codex_from_files(id_prefix) if found.id not in indexed]
     return sessions
 
 
@@ -464,10 +680,24 @@ def _pbtxt_title(path):
     return raw.decode("utf-8", errors="replace")
 
 
+def antigravity_summaries_file():
+    return os.path.join(antigravity_root(), "conversation_summaries.db")
+
+
+def antigravity_folders(id_prefix=""):
+    return glob_paths(os.path.join(antigravity_root(), "brain"), [(id_prefix or "") + "*"])
+
+
+def antigravity_logs(folder):
+    # transcript.jsonl is the same log with long fields truncated.
+    logs = os.path.join(folder, ".system_generated", "logs")
+    return [os.path.join(logs, name) for name in ("transcript_full.jsonl", "transcript.jsonl")]
+
+
 def antigravity_sessions(id_prefix=""):
     root = antigravity_root()
     titles, workspaces = {}, {}
-    con = open_db(os.path.join(root, "conversation_summaries.db"))
+    con = open_db(antigravity_summaries_file())
     if con is not None:
         try:
             for cid, title, uris in con.execute(
@@ -481,14 +711,9 @@ def antigravity_sessions(id_prefix=""):
         finally:
             con.close()
     sessions = []
-    for folder in glob.glob(os.path.join(root, "brain", (id_prefix or "") + "*")):
+    for folder in antigravity_folders(id_prefix):
         cid = os.path.basename(folder)
-        logs = os.path.join(folder, ".system_generated", "logs")
-        # transcript.jsonl is the same log with long fields truncated.
-        path = next(
-            (p for p in (os.path.join(logs, n) for n in ("transcript_full.jsonl", "transcript.jsonl")) if os.path.isfile(p)),
-            "",
-        )
+        path = next((p for p in antigravity_logs(folder) if is_file(p)), "")
         if not path:
             continue
         title = titles.get(cid) or _pbtxt_title(os.path.join(root, "annotations", cid + ".pbtxt"))
@@ -496,6 +721,74 @@ def antigravity_sessions(id_prefix=""):
             Session("antigravity", cid, path, dedupe([title]), workspaces.get(cid, ""), os.path.getmtime(path))
         )
     return sessions
+
+
+# ---- What --out must not replace
+
+
+def store_files():
+    """(root, path) of the files read above, found by the same searches."""
+    for path in claude_logs():
+        yield claude_root(), path
+        # Also tells where the session's own folder is, title or not.
+        yield claude_root(), claude_title_file(path)
+    for path in glob_paths(claude_root(), ["projects", "*", "*", "subagents", "*.jsonl"]):
+        yield claude_root(), path
+    for path in claude_desktop_records():
+        yield claude_desktop_root(), path
+    for base, segments in codex_rollout_folders("rollout-*.jsonl*"):
+        for path in glob_paths(base, segments):
+            yield codex_root(), path
+    for recorded in codex_recorded():
+        for path in codex_forms(recorded):
+            yield codex_root(), path
+    for path in codex_indexes() + [codex_names_file()]:
+        yield codex_root(), path
+    for folder in antigravity_folders():
+        for path in antigravity_logs(folder):
+            yield antigravity_root(), path
+    for path in glob_paths(antigravity_root(), ["annotations", "*.pbtxt"]) + [antigravity_summaries_file()]:
+        yield antigravity_root(), path
+
+
+def codex_recorded():
+    """Every rollout path in the index, which can be outside Codex's folder."""
+    con = _codex_db(quiet=True)
+    if con is None:
+        return []
+    try:
+        return [path for (path,) in con.execute("select rollout_path from threads") if isinstance(path, str)]
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+def store_places():
+    """Identities of the places --out must not write in: the tools' folders,
+    and wherever their files are when a link or the index leads elsewhere. A
+    link that leads to none of them protects nothing: a conversation's own
+    files can link to any folder."""
+    places = {identity(root) for root in (claude_root(), claude_desktop_root(), codex_root(), antigravity_root())}
+    seen = set()
+    for root, path in store_files():
+        exists = is_file(path)
+        if not path.startswith(os.path.join(root, "")):
+            if exists:
+                places.add(identity(path))
+            continue
+        # A title may be missing, but not the folder it would be in.
+        if not exists and os.path.basename(path) != CLAUDE_TITLE_FILE:
+            continue
+        while len(path) > len(root) and path not in seen:
+            seen.add(path)
+            if is_link(path):
+                places.add(identity(path))
+            path = os.path.dirname(path)
+    for database in codex_indexes() + [antigravity_summaries_file()]:
+        for suffix in ("-wal", "-shm", "-journal"):  # SQLite's, beside the file itself
+            places.add(identity(os.path.realpath(database) + suffix))
+    return places - {None}
 
 
 # ---- Resolution
@@ -534,10 +827,12 @@ def resolve(ref, tool="", include_subagents=False):
     tools = (tool,) if tool else TOOLS
 
     expanded = os.path.expanduser(ref)
-    if os.path.isfile(expanded):
+    if is_file(expanded):
         ids = UUID_RE.findall(os.path.basename(expanded))
         sid = ids[-1].lower() if ids else os.path.basename(expanded)
         session = Session(tool or sniff_tool(expanded), sid, expanded, [], "", os.path.getmtime(expanded))
+        if session.tool == "codex" and ids:
+            session.id = codex_log_ids(expanded)[0]
         if session.tool == "claude" and expanded.endswith(".jsonl"):
             titles, session.cwd, session.preview = _claude_meta(expanded)
             session.names = dedupe([titles["custom-title"], titles["ai-title"], titles["agent-name"]])
@@ -573,9 +868,18 @@ def resolve(ref, tool="", include_subagents=False):
     return [s for s in sessions if s.matches(wanted, False)], "name-substring"
 
 
+def raise_if_unreadable(since=0):
+    """Nothing matched, but part of the store could not be searched: say so,
+    because the fix is access, not a different reference. `since` is the
+    length UNREADABLE had before the search in question."""
+    if UNREADABLE[since:]:
+        raise ReaderError("cannot read %s; check that this process may read it" % min(UNREADABLE[since:]))
+
+
 def resolve_one(ref, tool="", include_subagents=False):
     sessions, how = resolve(ref, tool, include_subagents)
     if not sessions:
+        raise_if_unreadable()
         raise ReaderError(
             'no session matches "%s". Try `list --query <part of the name>`, or pass --tool.' % ref,
             EXIT_NOT_FOUND,
@@ -589,8 +893,10 @@ def resolve_one(ref, tool="", include_subagents=False):
         )
     session = sessions[0]
     if session.tool == "codex":
+        mark = len(UNREADABLE)
         located = codex_locate(session.id, session.path)
         if not located:
+            raise_if_unreadable(mark)
             raise ReaderError("Codex thread %s is indexed but its rollout file is missing" % session.id, EXIT_NOT_FOUND)
         session.path = located
     return session
@@ -626,6 +932,42 @@ class Ev:
     size: int = 0  # full length of a result, kept even when its text is not
     level: int = 0  # lowest detail level that shows it: 0 dialogue, 1 tools, 2 full
     raw: str = ""  # complete call input, kept at full detail only
+    exit_code: object = None  # of a result, when the transcript records one
+
+
+@dataclass
+class Conversation:
+    events: list
+    sources: list  # every file it was read from
+    history: list = field(default_factory=list)  # header lines about the files other than the first
+    complete: bool = True  # whether all of those were found
+
+
+# The formats are private and change, so a value may be of any type. One that
+# is not what the parser expects is treated as absent.
+
+
+def as_str(value):
+    return value if isinstance(value, str) else ""
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def py_str(value):
+    """Any JSON value as text."""
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def text_or(record, key, default):
+    return py_str(record[key]) if key in record else default
 
 
 SALIENT_KEYS = (
@@ -650,10 +992,10 @@ def summarize_input(value):
                 continue
             if isinstance(picked, list):
                 # ["bash", "-lc", "<script>"] -> the script
-                picked = picked[-1] if len(picked) == 3 and picked[1] in ("-lc", "-c") else " ".join(map(str, picked))
+                picked = picked[-1] if len(picked) == 3 and picked[1] in ("-lc", "-c") else " ".join(map(py_str, picked))
             if isinstance(picked, dict):
                 return summarize_input(picked)
-            return one_line(str(picked), CALL_SUMMARY)
+            return one_line(py_str(picked), CALL_SUMMARY)
     return one_line(json.dumps(value, ensure_ascii=False), CALL_SUMMARY)
 
 
@@ -668,23 +1010,23 @@ def flatten_content(content):
     if isinstance(content, str):
         return content
     parts = []
-    for block in content or []:
+    for block in as_list(content):
         if isinstance(block, str):
             parts.append(block)
         elif isinstance(block, dict):
             text = block.get("text")
             if isinstance(text, str):
                 parts.append(text)
-            elif "image" in str(block.get("type", "")):
+            elif "image" in text_or(block, "type", ""):
                 parts.append("[image]")
             elif block.get("type") == "tool_reference":
-                parts.append("[tool: %s]" % block.get("tool_name", "?"))
+                parts.append("[tool: %s]" % text_or(block, "tool_name", "?"))
     return "\n".join(parts)
 
 
-def result_event(text, call_id, ts, detail):
+def result_event(text, call_id, ts, detail, exit_code=None):
     kept = text if detail == "full" else text[: RESULT_EXCERPT + 1] if detail == "tools" else ""
-    return Ev("result", kept, ts, call_id=call_id, size=len(text), level=1)
+    return Ev("result", kept, ts, call_id=call_id, size=len(text), level=1, exit_code=exit_code)
 
 
 # ---- Claude Code
@@ -709,97 +1051,162 @@ def _claude_user_text(text, is_meta, ts, detail):
         args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
         if name:
             text = (name.group(1).strip() + " " + (args.group(1).strip() if args else "")).strip()
-    if detail != "full":
-        text = REMINDER_RE.sub("", text).strip()
-    return Ev("user", text, ts) if text else None
+    # Whether this is a user message must not depend on the detail level, or
+    # turn numbers would differ between levels.
+    visible = REMINDER_RE.sub("", text).strip()
+    if not visible:
+        return Ev("note", text, ts, level=2) if text.strip() else None
+    return Ev("user", text if detail == "full" else visible, ts)
 
 
 def parse_claude(path, detail):
-    events = []
+    events = []  # every conversational record, with whether it is sidechain traffic
     for record in iter_json_lines(path):
         kind = record.get("type")
-        if kind not in ("user", "assistant") or record.get("isSidechain"):
+        if kind not in ("user", "assistant"):
             continue
-        ts = record.get("timestamp", "")
-        content = (record.get("message") or {}).get("content")
+        first_new = len(events)
+        ts = as_str(record.get("timestamp"))
+        content = as_dict(record.get("message")).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else as_list(content)
+        blocks = [block for block in blocks if isinstance(block, dict)]
+        side = bool(record.get("isSidechain"))
         if kind == "assistant":
-            for block in content if isinstance(content, list) else [{"type": "text", "text": content or ""}]:
+            for block in blocks:
                 btype = block.get("type")
-                if btype == "text" and block.get("text", "").strip():
+                if btype == "text" and as_str(block.get("text")).strip():
                     events.append(Ev("assistant", block["text"], ts))
-                elif btype == "thinking" and block.get("thinking", "").strip() and detail == "full":
-                    events.append(Ev("thinking", block["thinking"], ts, level=2))
+                elif btype == "thinking" and as_str(block.get("thinking")).strip():
+                    events.append(Ev("thinking", block["thinking"] if detail == "full" else "", ts, level=2))
                 elif btype in ("tool_use", "server_tool_use"):
                     events.append(
-                        Ev("call", summarize_input(block.get("input")), ts, block.get("name", "?"),
-                           block.get("id", ""), raw=raw_input(block.get("input"), detail))
+                        Ev("call", summarize_input(block.get("input")), ts, text_or(block, "name", "?"),
+                           as_str(block.get("id")), raw=raw_input(block.get("input"), detail))
                     )
+            events[first_new:] = [(side, event) for event in events[first_new:]]
             continue
         if record.get("isCompactSummary"):
             summary = flatten_content(content)
             events.append(Ev("note", "context compacted here; earlier turns above remain in this transcript", ts))
             if detail == "full":
                 events.append(Ev("note", summary, ts, level=2))
+            events[first_new:] = [(side, event) for event in events[first_new:]]
             continue
-        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
         for block in blocks:
             btype = block.get("type")
             if btype == "text":
-                event = _claude_user_text(block.get("text", ""), record.get("isMeta"), ts, detail)
+                event = _claude_user_text(as_str(block.get("text")), record.get("isMeta"), ts, detail)
                 if event:
                     events.append(event)
             elif btype == "tool_result":
-                events.append(result_event(flatten_content(block.get("content")), block.get("tool_use_id", ""), ts, detail))
+                events.append(result_event(flatten_content(block.get("content")), as_str(block.get("tool_use_id")), ts, detail))
             elif btype == "image":
                 events.append(Ev("user", "[image]", ts))
-    return events
+        events[first_new:] = [(side, event) for event in events[first_new:]]
+    main = [event for side, event in events if not side]
+    if any(event.kind != "note" for event in main):
+        return main
+    # A subagent transcript: its conversation is sidechain records only.
+    return [event for _, event in events]
 
 
 # ---- Codex
 
 # Context the client injects as role=user messages. Real user text starts
 # with a lowercase snake_case tag far less often than these do.
-CODEX_INJECTED_RE = re.compile(r"\s*(<[a-z][a-z0-9_]*[\s>]|# AGENTS\.md instructions)")
-CODEX_NOTABLE_TAGS = ("<turn_aborted>", "<subagent_notification")
+CODEX_INJECTED_TAGS = (
+    "environment_context", "user_instructions", "skill", "recommended_plugins", "codex_internal_context",
+    "external_codex_apps_open_page", "in-app-browser-context",
+)
+CODEX_NOTABLE_TAGS = ("turn_aborted", "subagent_notification", "heartbeat")
+CODEX_INJECTED_HEADING = "# AGENTS.md instructions"
+
+
+def opens_with_tag(text, names):
+    """True when text starts with <name> or <name ...> for one of the names;
+    <name-more> is a different tag."""
+    text = text.lstrip()
+    for name in names:
+        if text.startswith("<" + name):
+            after = text[len(name) + 1 : len(name) + 2]
+            if after == ">" or after.isspace():
+                return True
+    return False
 CODEX_CALL_TYPES = ("function_call", "custom_tool_call", "local_shell_call", "web_search_call", "tool_search_call")
 
 
-def _codex_output_text(output):
+def _codex_output(output):
+    """(text, exit code or None) of a tool output in any of its recorded shapes."""
     if isinstance(output, (list, dict)):
-        return flatten_content(output) if isinstance(output, list) else json.dumps(output, ensure_ascii=False)
+        return (flatten_content(output) if isinstance(output, list) else json.dumps(output, ensure_ascii=False)), None
     if isinstance(output, str) and output.startswith("{"):
         try:
             parsed = json.loads(output)
         except ValueError:
-            return output
+            return output, None
         if isinstance(parsed, dict) and isinstance(parsed.get("output"), str):
-            return parsed["output"]
-    return output or ""
+            metadata = parsed.get("metadata")
+            code = metadata.get("exit_code") if isinstance(metadata, dict) else None
+            return parsed["output"], code if isinstance(code, int) and not isinstance(code, bool) else None
+    return "" if output is None else py_str(output), None
 
 
-def parse_codex(path, detail):
-    events = []
+def _is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+@dataclass
+class CodexLog:
+    """One rollout file. Ordinals number a conversation's records across the
+    logs that hold it, so a log that continues another starts where it left."""
+    events: list
+    base: object = None  # (log id, first ordinal not shared) of the log this one continues
+    base_unknown: bool = False  # it continues one, but how is not in a form known here
+    first_ordinal: object = None
+    next_ordinal: int = 0
+
+
+def parse_codex_log(path, detail, before=None):
+    """Records of one rollout, or only those before the given ordinal."""
+    events, base, base_unknown, first_ordinal, next_ordinal = [], None, False, None, 0
+    seen_meta = False
     for record in iter_json_lines(path):
+        ordinal = record.get("ordinal")
+        if _is_count(ordinal):
+            next_ordinal = ordinal + 1
+            if first_ordinal is None:
+                first_ordinal = ordinal
+        if record.get("type") == "session_meta" and not seen_meta:
+            seen_meta = True
+            shared = as_dict(record.get("payload")).get("history_base")
+            log_id, end = as_dict(shared).get("thread_id"), as_dict(shared).get("end_ordinal_exclusive")
+            if isinstance(log_id, str) and UUID_RE.fullmatch(log_id) and _is_count(end):
+                base = (log_id.lower(), end)
+            else:
+                base_unknown = shared is not None
+        if before is not None and next_ordinal > before:
+            break
         kind = record.get("type")
-        ts = record.get("timestamp", "")
-        payload = record.get("payload") or {}
-        ptype = payload.get("type")
+        ts = as_str(record.get("timestamp"))
+        payload = as_dict(record.get("payload"))
+        ptype = as_str(payload.get("type"))
         if kind == "compacted":
             events.append(Ev("note", "context compacted here; earlier turns above remain in this transcript", ts))
         elif kind == "event_msg" and ptype == "turn_aborted":
-            events.append(Ev("note", "turn aborted (%s)" % payload.get("reason", "interrupted"), ts))
+            events.append(Ev("note", "turn aborted (%s)" % text_or(payload, "reason", "interrupted"), ts))
         if kind != "response_item":
             continue
         if ptype == "message":
-            role = payload.get("role")
+            role = text_or(payload, "role", "None")
             text = flatten_content(payload.get("content"))
             if not text.strip():
                 continue
             if role == "assistant":
                 events.append(Ev("assistant", text, ts))
             elif role == "user":
-                if CODEX_INJECTED_RE.match(text):
-                    notable = text.lstrip().startswith(CODEX_NOTABLE_TAGS)
+                notable = opens_with_tag(text, CODEX_NOTABLE_TAGS)
+                injected = opens_with_tag(text, CODEX_INJECTED_TAGS) or text.lstrip().startswith(CODEX_INJECTED_HEADING)
+                if notable or injected:
                     events.append(
                         Ev("note", text if detail == "full" else one_line(text, 300), ts, level=1 if notable else 2)
                     )
@@ -808,28 +1215,78 @@ def parse_codex(path, detail):
             elif detail == "full":
                 events.append(Ev("note", "[%s] %s" % (role, text), ts, level=2))
         elif ptype == "agent_message":
-            text = flatten_content(payload.get("content")) or str(payload.get("message") or payload.get("text") or "")
+            text = flatten_content(payload.get("content")) or py_str(payload.get("message") or payload.get("text") or "")
             if text.strip():
                 events.append(Ev("note", "agent message: " + (text if detail == "full" else one_line(text, 300)), ts, level=1))
-        elif ptype == "reasoning" and detail == "full":
+        elif ptype == "reasoning":
             text = flatten_content(payload.get("summary")) or flatten_content(payload.get("content"))
             if text.strip():
-                events.append(Ev("thinking", text, ts, level=2))
+                events.append(Ev("thinking", text if detail == "full" else "", ts, level=2))
         elif ptype in CODEX_CALL_TYPES:
             if ptype == "function_call":
-                name, value = payload.get("name", "?"), payload.get("arguments")
+                name, value = text_or(payload, "name", "?"), payload.get("arguments")
             elif ptype == "custom_tool_call":
-                name, value = payload.get("name", "?"), payload.get("input")
+                name, value = text_or(payload, "name", "?"), payload.get("input")
             elif ptype == "local_shell_call":
                 name, value = "shell", payload.get("action")
             else:
                 name, value = ptype[: -len("_call")], payload.get("action") or payload.get("arguments") or payload
             events.append(
-                Ev("call", summarize_input(value), ts, name, payload.get("call_id", ""), raw=raw_input(value, detail))
+                Ev("call", summarize_input(value), ts, name, as_str(payload.get("call_id")), raw=raw_input(value, detail))
             )
-        elif ptype and ptype.endswith("_output"):
-            events.append(result_event(_codex_output_text(payload.get("output")), payload.get("call_id", ""), ts, detail))
-    return events
+        elif ptype.endswith("_output"):
+            text, exit_code = _codex_output(payload.get("output"))
+            events.append(result_event(text, as_str(payload.get("call_id")), ts, detail, exit_code))
+    return CodexLog(events, base, base_unknown, first_ordinal, next_ordinal)
+
+
+def codex_start_gap(log, path, before):
+    """What is wrong with where a log starts, or "". Every log numbers its
+    records on from the end of the one it continues, or from 0."""
+    if log.base_unknown:
+        return "%s has a history_base this version cannot read" % path
+    expected = log.base[1] if log.base else 0
+    first = log.first_ordinal
+    if first is None or first == expected or (before is not None and min(first, expected) >= before):
+        return ""  # as it should be, or after the part that is used
+    return "%s starts at record %d, not %d" % (path, first, expected)
+
+
+def parse_codex(path, detail):
+    """A log and, before it, the part it shares with the logs it continues."""
+    incomplete = "- warning: earlier history is incomplete: "
+    log, before = parse_codex_log(path, detail), None
+    parts, notes, sources = [log.events], [], [path]
+    seen = {codex_log_ids(path)[1]}
+    while True:
+        gap = codex_start_gap(log, sources[-1], before)
+        if gap:
+            notes.append(incomplete + gap)
+        if not log.base:
+            break
+        log_id, end = log.base
+        before = end if before is None else min(before, end)
+        mark = len(UNREADABLE)
+        found = "" if log_id in seen else codex_find_log(log_id)
+        if not found:
+            raise_if_unreadable(mark)
+            notes.append(incomplete + "log %s (records before %d) was not found" % (log_id, before))
+            break
+        seen.add(log_id)
+        sources.append(found)
+        log = parse_codex_log(found, detail, before)
+        parts.append(log.events)
+        if log.events:
+            notes.append("- continues: %s (records before %d)" % (found, before))
+        if log.next_ordinal < before:
+            notes.append(incomplete + "%s ends at record %d" % (found, log.next_ordinal))
+            break
+    return Conversation(
+        [event for part in reversed(parts) for event in part],
+        sources,
+        notes[::-1],
+        not any(note.startswith(incomplete) for note in notes),
+    )
 
 
 # ---- Antigravity
@@ -839,8 +1296,8 @@ def parse_antigravity(path, detail):
     events, pending = [], []
     for record in iter_json_lines(path):
         kind = record.get("type")
-        ts = record.get("created_at", "")
-        content = record.get("content") or ""
+        ts = as_str(record.get("created_at"))
+        content = as_str(record.get("content"))
         if kind == "USER_INPUT":
             pending = []
             text = content
@@ -857,29 +1314,34 @@ def parse_antigravity(path, detail):
             events.append(Ev("user", text, ts))
         elif kind == "PLANNER_RESPONSE":
             pending = []
-            if record.get("thinking") and detail == "full":
-                events.append(Ev("thinking", record["thinking"], ts, level=2))
+            thinking = as_str(record.get("thinking"))
+            if thinking:
+                events.append(Ev("thinking", thinking if detail == "full" else "", ts, level=2))
             if content.strip():
                 events.append(Ev("assistant", content, ts))
-            for position, call in enumerate(record.get("tool_calls") or []):
-                call_id = "step%s-%d" % (record.get("step_index"), position)
+            for position, call in enumerate(map(as_dict, as_list(record.get("tool_calls")))):
+                call_id = "step%s-%d" % (text_or(record, "step_index", "None"), position)
                 pending.append(call_id)
                 events.append(
-                    Ev("call", summarize_input(call.get("args")), ts, call.get("name", "?"), call_id,
+                    Ev("call", summarize_input(call.get("args")), ts, text_or(call, "name", "?"), call_id,
                        raw=raw_input(call.get("args"), detail))
                 )
         elif kind == "GENERIC":
             # Tool results carry no call id; they follow their calls in order.
             call_id = pending.pop(0) if pending else ""
             if record.get("error"):
-                content += "\n[error] %s" % record["error"]
+                content += "\n[error] " + py_str(record["error"])
             events.append(result_event(content, call_id, ts, detail))
         elif content.strip():
             events.append(Ev("note", content if detail == "full" else one_line(content, 300), ts, level=1))
     return events
 
 
-PARSERS = {"claude": parse_claude, "codex": parse_codex, "antigravity": parse_antigravity}
+def parse(session, detail):
+    if session.tool == "codex":
+        return parse_codex(session.path, detail)
+    parser = {"claude": parse_claude, "antigravity": parse_antigravity}[session.tool]
+    return Conversation(parser(session.path, detail), [session.path])
 
 
 # --------------------------------------------------------------------------
@@ -915,7 +1377,8 @@ def render_turn(number, events, detail, results, called):
             if event.call_id in called or level == 0:
                 continue
             body = event.text[:RESULT_EXCERPT] if detail == "tools" else event.text
-            blocks.append(("text", "← tool result (%s chars)\n\n%s" % (format(event.size, ","), fence(body))))
+            status = "" if event.exit_code is None else ", exit code %d" % event.exit_code
+            blocks.append(("text", "← tool result (%s chars%s)\n\n%s" % (format(event.size, ","), status, fence(body))))
             continue
         if event.kind == "note":
             blocks.append(("text", "> [note] " + event.text.replace("\n", "\n> ")))
@@ -931,7 +1394,8 @@ def render_turn(number, events, detail, results, called):
             result = results.get(event.call_id) if event.call_id else None
             if level == 0:
                 if result is not None:
-                    line += "  (output %s chars, not shown)" % format(result.size, ",")
+                    failed = "exit %d, " % result.exit_code if result.exit_code else ""
+                    line += "  (%soutput %s chars, not shown)" % (failed, format(result.size, ","))
                 blocks.append(("call", line))
                 continue
             if event.raw and one_line(event.raw, 0) != event.text:
@@ -941,6 +1405,8 @@ def render_turn(number, events, detail, results, called):
                 line += "\n" + fence(shown, "  ")
                 if len(shown) < result.size:
                     line += "\n  … (%s of %s chars shown)" % (format(len(shown), ","), format(result.size, ","))
+            if result is not None and result.exit_code is not None:
+                line += "\n  [exit code %d]" % result.exit_code
             blocks.append(("text", line))
         else:
             blocks.append(("text", event.text.strip("\n")))
@@ -966,7 +1432,8 @@ def parse_turn_range(spec, total):
 
 
 def build_document(session, detail, turns_spec="", tail=0):
-    events = PARSERS[session.tool](session.path, detail)
+    conversation = parse(session, detail)
+    events = conversation.events
     results = {e.call_id: e for e in events if e.kind == "result" and e.call_id}
     called = {e.call_id for e in events if e.kind == "call" and e.call_id}
     turns = split_turns(events)
@@ -988,8 +1455,9 @@ def build_document(session, detail, turns_spec="", tail=0):
     if session.updated:
         header.append("- updated: " + epoch_time(session.updated))
     header.append("- source: " + session.path)
+    header += conversation.history
     shown = "all %d" % total if whole else "%d-%d of %d" % (first, last, total)
-    header.append("- turns: %s · detail: %s" % (shown, detail))
+    header.append("- turns: %s%s · detail: %s" % (shown, "" if conversation.complete else " (earlier history missing)", detail))
 
     sections = []  # (turn number, text, preview)
     for number in range(0 if whole else first, last + 1):
@@ -999,7 +1467,7 @@ def build_document(session, detail, turns_spec="", tail=0):
         preview = next((one_line(e.text, 70) for e in turns[number] if e.kind == "user"), "")
         stamp = local_time(next((e.ts for e in turns[number] if e.ts), ""))
         sections.append((number, text, preview, stamp))
-    return "\n".join(header), sections
+    return "\n".join(header), sections, conversation.sources
 
 
 def assemble(header, sections):
@@ -1019,27 +1487,185 @@ def assemble(header, sections):
 # Commands
 
 
+def fnv1a(text):
+    value = 0x811C9DC5
+    for byte in text.encode("utf-8"):
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return "%08x" % value
+
+
+def default_output_path(session, detail, turns, tail, document):
+    """One file per session, view and content. Ids alone are not enough: Codex
+    ids share their leading characters, and a transcript read by path may have
+    no id. The content hash keeps an earlier copy, and the index printed for
+    it, intact when a session that is still growing is read again."""
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", session.id)[:80]
+    suffix = ("-turns" + turns) if turns else ("-tail%d" % tail if tail else "")
+    source = fnv1a(os.path.realpath(session.path))
+    name = "%s-%s-%s-%s%s-%s.md" % (session.tool, safe_id, source, detail, suffix, fnv1a(document))
+    return os.path.join(tempfile.gettempdir(), "session-reader", name)
+
+
+def absolute(path):
+    """The absolute path with its `..` kept, unlike os.path.abspath: after a
+    symlink, `..` is the parent of what the link leads to."""
+    if os.name == "nt":  # where the system itself drops the .. first
+        return os.path.abspath(path)
+    full = os.path.join(os.getcwd(), path)
+    root = "//" if full.startswith("//") and not full.startswith("///") else "/"
+    name = "/".join(part for part in full.split("/") if part not in ("", "."))
+    return root + name + ("/" if name and full.endswith("/") else "")
+
+
+def destination(out):
+    """The path of `out` with every link followed. Writing only there, and
+    checking that very path, leaves no spelling that is checked as one file
+    and replaces another."""
+    path = os.path.join(os.getcwd(), out)
+    for _ in range(40):  # a link can lead to a link
+        folder, name = os.path.split(path)
+        if name in ("", ".", ".."):
+            raise IsADirectoryError(path)
+        path = os.path.join(real_folder(folder), name)
+        # A device is opened by the name it was given.
+        if not os.path.islink(path) or (os.path.exists(path) and not os.path.isfile(path)):
+            return path
+        path = os.path.join(os.path.dirname(path), os.readlink(path))
+    raise OSError("too many links: " + path)
+
+
+def real_folder(folder):
+    """A folder's path with every link followed. Missing folders are to be
+    made later, so nothing may lead back out of one, as for the system."""
+    missing = []
+    while not os.path.lexists(folder):
+        parent, name = os.path.split(folder)
+        if name == ".." or parent == folder:
+            raise FileNotFoundError(folder)
+        if name not in ("", "."):
+            missing.insert(0, name)
+        folder = parent
+    if not os.path.isdir(folder):
+        raise NotADirectoryError(folder)
+    return os.path.join(os.path.realpath(folder), *missing)
+
+
+def write_private(path, text, shared_folder):
+    """Transcripts carry whatever passed through the session, so keep the copy
+    readable by its owner only.
+
+    The text goes to a new file that then takes the name, so nobody reading
+    the old file sees it half-written, and another name of the old file (a
+    hard link) keeps its content. Missing folders are made, and removed again
+    if the writing fails."""
+    made = []
+    try:
+        make_folders(os.path.dirname(path), made)
+        write_file(path, text, shared_folder)
+    except BaseException:
+        for folder in reversed(made):
+            try:
+                os.rmdir(folder)  # refuses when something else has been put there
+            except OSError:
+                break
+        raise
+
+
+def make_folders(folder, made):
+    """Make a folder and those above it that are missing, for their owner
+    only, and add each one made to `made`."""
+    missing = []
+    while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
+        missing.append(folder)
+        folder = os.path.dirname(folder)
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:  # made by another process meanwhile
+            continue
+        made.append(folder)
+
+
+def write_file(path, text, shared_folder):
+    data = text.encode("utf-8")
+    folder = os.path.dirname(path)
+    if shared_folder and os.name != "nt" and stat.S_IMODE(os.stat(folder).st_mode) & 0o077:
+        os.chmod(folder, 0o700)
+    if os.path.lexists(path) and not os.path.isfile(path):  # a device or a pipe
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return
+    descriptor, draft = tempfile.mkstemp(prefix=".session-reader-", dir=folder)  # mode 0600
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        os.replace(draft, path)
+    except BaseException:
+        os.remove(draft)
+        raise
+
+
+def has_content(path, text):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read() == text.encode("utf-8")
+    except OSError:
+        return False
+
+
+def leads_through(path, places):
+    """Whether a path, or a folder on the way to it, is one of `places`."""
+    while True:
+        if identity(path) in places:
+            return True
+        if os.path.basename(path) == "..":  # back out of the folders before it
+            path = os.path.realpath(path)
+            continue
+        if os.path.dirname(path) == path:
+            return False
+        path = os.path.dirname(path)
+
+
+def in_stores(out, place):
+    """Whether a file is inside a folder one of the tools keeps its data in, by
+    the path it was given as or with the links followed."""
+    places = store_places()
+    return leads_through(absolute(out), places) or leads_through(place, places)
+
+
+def check_out(out, place, sources):
+    """Refuse to replace what cannot be made again: a transcript being read,
+    or anything else the tools keep. `place` is the destination of `out`."""
+    if not os.path.exists(place):
+        return
+    for source in sources:
+        if os.path.samefile(place, source):
+            raise ReaderError("--out points at the transcript being read (%s); choose another path" % source)
+    if not os.path.isdir(place) and in_stores(out, place):
+        raise ReaderError("--out points at a file of the session stores (%s); choose another path" % out)
+
+
 def cmd_show(args):
     session = resolve_one(args.ref, args.tool, args.all)
-    header, sections = build_document(session, args.detail, args.turns, args.tail)
+    header, sections, sources = build_document(session, args.detail, args.turns, args.tail)
     document, index = assemble(header, sections)
     if not args.out and (args.stdout or len(document) <= args.inline_limit):
         sys.stdout.write(document)
         return 0
 
-    out = args.out
-    if not out:
-        suffix = ("-turns" + args.turns) if args.turns else ("-tail%d" % args.tail if args.tail else "")
-        folder = os.path.join(tempfile.gettempdir(), "session-reader")
-        out = os.path.join(folder, "%s-%s-%s%s.md" % (session.tool, session.id[:8], args.detail, suffix))
+    out = args.out or default_output_path(session, args.detail, args.turns, args.tail, document)
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        with open(out, "w", encoding="utf-8") as handle:
-            handle.write(document)
-        where = "Full transcript (%s chars, %d lines) written to:\n%s" % (
-            format(len(document), ","), document.count("\n"), os.path.abspath(out))
-    except OSError as exc:
-        where = "Could not write the transcript to %s (%s). Pass --out <writable path>." % (out, exc)
+        place = destination(out)
+        if args.out:
+            check_out(out, place, sources)
+        # The default name carries a content hash: a file already there is this
+        # document, perhaps being read, and stays as it is.
+        if args.out or not has_content(place, document):
+            write_private(place, document, shared_folder=not args.out)
+    except OSError:
+        raise ReaderError("cannot write the transcript to %s; pass --out <writable path>" % out)
+    where = "Full transcript (%s chars, %d lines) written to:\n%s" % (
+        format(len(document), ","), document.count("\n"), absolute(out))
     print(header)
     print()
     print(where)
@@ -1057,20 +1683,36 @@ def cmd_show(args):
 
 def cmd_resolve(args):
     sessions, how = resolve(args.ref, args.tool, args.all)
+    if not sessions:
+        raise_if_unreadable()
     sessions.sort(key=newest_first)
+    missing = 0
     for session in sessions:
-        if session.tool == "codex":
-            session.path = codex_locate(session.id, session.path) or session.path
+        if session.tool != "codex":
+            continue
+        mark = len(UNREADABLE)
+        located = codex_locate(session.id, session.path)
+        if located:
+            session.path = located
+            continue
+        if len(sessions) == 1:
+            raise_if_unreadable(mark)
+        if len(UNREADABLE) == mark:
+            missing += 1
+            session.path = ""
+            session.note = ", ".join(filter(None, [session.note, "missing"]))
     if args.json:
         print(json.dumps({"matched_by": how, "sessions": [s.as_dict() for s in sessions]}, ensure_ascii=False, indent=2))
     elif sessions:
         print("matched by %s: %d" % (how, len(sessions)))
         print(format_table(sessions))
-        if len(sessions) == 1:
+        if len(sessions) == 1 and not missing:
             print("path: " + sessions[0].path)
     else:
         print('no session matches "%s"' % args.ref)
-    return 0 if len(sessions) == 1 else EXIT_AMBIGUOUS if sessions else EXIT_NOT_FOUND
+    if len(sessions) > 1:
+        return EXIT_AMBIGUOUS
+    return EXIT_NOT_FOUND if missing or not sessions else 0
 
 
 def cmd_list(args):
@@ -1079,8 +1721,8 @@ def cmd_list(args):
         wanted = norm(args.query)
         sessions = [s for s in sessions if s.matches(wanted, False)]
     if args.cwd:
-        wanted = args.cwd.casefold()
-        sessions = [s for s in sessions if wanted in s.cwd.casefold()]
+        wanted = args.cwd.lower()
+        sessions = [s for s in sessions if s.in_cwd(wanted)]
     if args.since:
         try:
             since = time.mktime(time.strptime(args.since, "%Y-%m-%d"))
@@ -1105,6 +1747,7 @@ def build_parser():
         description="Read local Claude Code, Codex and Antigravity sessions as Markdown. "
         "A bare reference with no subcommand is treated as `show`.",
     )
+    parser.add_argument("-V", "--version", action="version", version="session-reader " + VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p):
@@ -1142,19 +1785,58 @@ def build_parser():
     return parser
 
 
+def is_utf8(argument):
+    """Whether an argument was UTF-8 before Python decoded it."""
+    try:
+        os.fsencode(argument).decode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def finish(text, code):
+    """The exit code, once the result is known to have arrived."""
+    error = write(sys.stdout, text)
+    # A closed pipe (`| head`) is not an error worth reporting. Windows calls
+    # it an invalid argument.
+    closed = (errno.EPIPE, errno.EINVAL) if os.name == "nt" else (errno.EPIPE,)
+    if error and error.errno not in closed:
+        complain("cannot write to stdout")
+        return EXIT_ERROR
+    return code
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in ("show", "resolve", "list", "-h", "--help"):
+    if not all(map(is_utf8, argv)):
+        complain("arguments must be valid UTF-8")
+        return EXIT_ERROR
+    if argv and argv[0] not in ("show", "resolve", "list", "-h", "--help", "-V", "--version"):
         argv.insert(0, "show")
-    args = build_parser().parse_args(argv)
     try:
-        return args.func(args)
+        args = build_parser().parse_args(argv)
+    except SystemExit as stop:  # --help, --version, or a usage error
+        write(sys.stderr, "")  # what argparse has left in the buffer
+        return finish("", stop.code)
+    del UNREADABLE[:]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = args.func(args)
     except ReaderError as exc:
-        print(str(exc), file=sys.stderr)
+        complain(str(exc))
         return exc.code
-    except BrokenPipeError:
-        return 0
+    except OSError as exc:
+        complain("cannot read %s; check that this process may read it" % (exc.filename or "the session store"))
+        return EXIT_ERROR
+    return finish(output.getvalue(), code)
 
 
 if __name__ == "__main__":
+    # Buffered, because `python -u` drops what cannot be written at once, and in
+    # UTF-8, because what Windows would use, such as cp932, cannot hold everything.
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)  # None when it was closed
+        raw = getattr(stream.buffer, "raw", stream.buffer) if stream else io.FileIO(os.devnull, "w")
+        setattr(sys, name, io.TextIOWrapper(
+            io.BufferedWriter(raw), encoding="utf-8", errors="backslashreplace", newline="\n"))
     sys.exit(main())

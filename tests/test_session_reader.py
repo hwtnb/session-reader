@@ -20,7 +20,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "skills", "session-reader", "scripts", "session_reader.py")
@@ -41,20 +43,53 @@ CODEX_MIX_ID = "01a2025a-0000-7000-8000-0000000000c1"
 CODEX_SUB_ID = "01a2025a-0000-7000-8000-0000000000c2"
 AGY_MIX_ID = "66666666-6666-4666-8666-666666666666"
 
+CLAUDE_THINK_ID = "77777777-7777-4777-8777-777777777777"
+CODEX_UNINDEXED_ID = "01a2025a-0000-7000-8000-0000000000d1"
+CODEX_PAIR_INDEXED = "0bbb0000-0000-7000-8000-000000000001"
+CODEX_PAIR_UNINDEXED = "0bbb0000-0000-7000-8000-000000000002"
+CODEX_REPLACED_THREAD = "0ccc0000-0000-7000-8000-000000000001"
+CODEX_REPLACED_LOG = "0ddd0000-0000-7000-8000-000000000002"
+# Threads whose log continues another log (session_meta.history_base).
+CODEX_PARENT = "0f000000-0000-7000-8000-000000000001"
+CODEX_CHAIN = "0f100000-0000-7000-8000-000000000001"
+CODEX_CHAIN_LOG = "0f200000-0000-7000-8000-000000000002"
+CODEX_REBRANCH = "0f300000-0000-7000-8000-000000000001"
+CODEX_BASE_GONE = "0f400000-0000-7000-8000-000000000001"
+CODEX_BASE_SHORT = "0f500000-0000-7000-8000-000000000001"
+CODEX_BASE_LOOP = "0f600000-0000-7000-8000-000000000001"
+# Threads with an old log and its replacement, in different folders.
+CODEX_MOVED = "0f700000-0000-7000-8000-000000000001"
+CODEX_LOST = "0f800000-0000-7000-8000-000000000001"
+CODEX_TWO_LOGS = "0f900000-0000-7000-8000-000000000001"
+
 BIN = os.environ.get("SESSION_READER_BIN")
 if BIN:
     BIN = os.path.abspath(BIN)
 
 
-def run_python(argv):
+def run_python(argv, cwd=None):
     out, err = io.StringIO(), io.StringIO()
+    here = os.getcwd()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = sr.main(list(argv))
+        try:
+            if cwd:
+                os.chdir(cwd)
+            code = sr.main(list(argv))
+        except SystemExit as stop:  # argparse: --version, --help, usage errors
+            code = stop.code
+        finally:
+            os.chdir(here)
     return code, out.getvalue(), err.getvalue()
 
 
-def run_binary(argv):
-    done = subprocess.run([BIN] + list(argv), capture_output=True, encoding="utf-8")
+def run_script(argv, cwd=None):
+    """The script as a separate process, so its real stdout encoding is exercised."""
+    done = subprocess.run([sys.executable, SCRIPT] + list(argv), capture_output=True, encoding="utf-8", cwd=cwd)
+    return done.returncode, done.stdout, done.stderr
+
+
+def run_binary(argv, cwd=None):
+    done = subprocess.run([BIN] + list(argv), capture_output=True, encoding="utf-8", cwd=cwd)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -93,6 +128,65 @@ def can_zst():
         return shutil.which("zstd") is not None
 
 
+def wrong_types(record):
+    """The record with each of its values, in turn, replaced by one of another type."""
+
+    def places(value, at=()):
+        items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+        for key, inner in items:
+            yield at + (key,)
+            yield from places(inner, at + (key,))
+
+    for at in places(record):
+        for other in (None, True, 0, 7, 1.5, "", "str", [], ["x"], [1], [None], {}, {"k": "v"}, {"text": 5}):
+            changed = json.loads(json.dumps(record))
+            holder = changed
+            for key in at[:-1]:
+                holder = holder[key]
+            holder[at[-1]] = other
+            yield changed
+
+
+# One record of every kind the parsers know, by tool; the last is an intact user message.
+KNOWN_RECORDS = {
+    "claude": [dict({"sessionId": "s", "timestamp": "2026-01-03T00:00:00Z"}, **fields) for fields in (
+        {"type": "user", "message": {"content": [{"type": "text", "text": "t"},
+                                                 {"type": "tool_result", "tool_use_id": "u", "content": [{"type": "text", "text": "r"}]}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "a"}, {"type": "thinking", "thinking": "th"},
+            {"type": "tool_use", "id": "u", "name": "Bash", "input": {"command": "ls"}}]}},
+        {"type": "user", "isCompactSummary": True, "message": {"content": "summary"}},
+        {"type": "user", "message": {"content": "残る本文"}},
+    )],
+    "codex": [{"type": "response_item", "timestamp": "2026-01-03T00:00:00Z", "payload": payload} for payload in (
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a"}]},
+        {"type": "function_call", "name": "shell", "call_id": "c", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c", "output": "{\"output\": \"o\", \"metadata\": {\"exit_code\": 1}}"},
+        {"type": "local_shell_call", "call_id": "e", "action": {"command": ["a", "b"]}},
+        {"type": "web_search_call", "action": {"query": "q"}},
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "s"}]},
+        {"type": "agent_message", "message": "m"},
+    )] + [
+        {"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "r"}},
+        {"type": "compacted", "payload": {}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "残る本文"}]}},
+    ],
+    "antigravity": [dict({"step_index": 1, "created_at": "2026-01-03T00:00:00Z"}, **fields) for fields in (
+        {"type": "PLANNER_RESPONSE", "content": "c", "thinking": "th", "tool_calls": [{"name": "n", "args": {"Path": "p"}}]},
+        {"type": "GENERIC", "content": "out", "error": "e"},
+        {"type": "SYSTEM_MESSAGE", "content": "s"},
+        {"type": "USER_INPUT", "content": "残る本文"},
+    )],
+}
+
+
+def write_wrong_types(folder, tool):
+    path = os.path.join(folder, "wrong-types-%s.jsonl" % tool)
+    records = [changed for record in KNOWN_RECORDS[tool] for changed in wrong_types(record)]
+    write_jsonl(path, records + KNOWN_RECORDS[tool][-1:])
+    return path
+
+
 class StoreFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -103,8 +197,11 @@ class StoreFixture(unittest.TestCase):
             "CODEX_HOME": os.path.join(cls.root, "codex"),
             "SESSION_READER_ANTIGRAVITY_DIR": os.path.join(cls.root, "antigravity"),
         }
+        cls.env["TMPDIR"] = os.path.join(cls.root, "tmp")
+        os.makedirs(cls.env["TMPDIR"])
         cls.saved = {key: os.environ.get(key) for key in cls.env}
         os.environ.update(cls.env)
+        tempfile.tempdir = None  # re-read TMPDIR
         cls.build_claude()
         cls.build_codex()
         cls.build_antigravity()
@@ -116,6 +213,7 @@ class StoreFixture(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        tempfile.tempdir = None
         shutil.rmtree(cls.root, ignore_errors=True)
 
     @classmethod
@@ -190,7 +288,29 @@ class StoreFixture(unittest.TestCase):
         desktop = os.path.join(cls.env["SESSION_READER_CLAUDE_DESKTOP_DIR"], "claude-code-sessions", "acct", "org")
         os.makedirs(desktop)
         with open(os.path.join(desktop, CLAUDE_LOCAL + ".json"), "w", encoding="utf-8") as handle:
-            json.dump({"sessionId": CLAUDE_LOCAL, "cliSessionId": CLAUDE_ID, "title": "デスクトップ側の名前", "cwd": "/work/alpha"}, handle)
+            json.dump({"sessionId": CLAUDE_LOCAL, "cliSessionId": CLAUDE_ID, "title": "デスクトップ側の名前",
+                       "cwd": "/work/moved", "originCwd": "/work/alpha"}, handle)
+
+        projects = os.path.join(cls.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha")
+        think = {"sessionId": CLAUDE_THINK_ID, "cwd": "/work/alpha"}
+        write_jsonl(os.path.join(projects, CLAUDE_THINK_ID + ".jsonl"), [
+            dict(think, type="user", message={"role": "user", "content": "質問A"}),
+            dict(think, type="assistant", message={"role": "assistant", "content": [{"type": "thinking", "thinking": "考え中"}]}),
+            dict(think, type="user", message={"role": "user", "content": "<system-reminder>only a reminder</system-reminder>"}),
+            dict(think, type="user", message={"role": "user", "content": "質問B"}),
+            dict(think, type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "回答B"}]}),
+        ])
+        mixed_side = {"sessionId": CLAUDE_ID, "cwd": "/work/alpha", "isSidechain": True, "agentId": "def"}
+        write_jsonl(os.path.join(projects, CLAUDE_ID, "subagents", "agent-def.jsonl"), [
+            {"type": "user", "sessionId": CLAUDE_ID, "isMeta": True, "message": {"role": "user", "content": "harness preface"}},
+            dict(mixed_side, type="user", message={"role": "user", "content": "子への別の依頼"}),
+            dict(mixed_side, type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "子の別の回答"}]}),
+        ])
+        side = {"sessionId": CLAUDE_ID, "cwd": "/work/alpha", "isSidechain": True, "agentId": "abc"}
+        write_jsonl(os.path.join(projects, CLAUDE_ID, "subagents", "agent-abc.jsonl"), [
+            dict(side, type="user", message={"role": "user", "content": "子への依頼"}),
+            dict(side, type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "子の回答"}]}),
+        ])
 
     @classmethod
     def build_codex(cls):
@@ -251,6 +371,29 @@ class StoreFixture(unittest.TestCase):
             item(17, type="agent_message", content=[{"type": "text", "text": "worker finished"}]),
             item(18, type="message", role="assistant", content=[{"type": "output_text", "text": "直しました。"}]),
         ])
+        # Present on disk, absent from the index.
+        write_jsonl(os.path.join(day, "rollout-2026-01-03T01-00-00-%s.jsonl" % CODEX_UNINDEXED_ID), [
+            item(1, type="message", role="user",
+                 content=[{"type": "input_text", "text": "<environment_context>\n<cwd>/work</cwd>\n</environment_context>"}]),
+            item(2, type="message", role="user", content=[{"type": "input_text", "text": "<div>この要素を中央に寄せたい</div>"}]),
+            item(3, type="message", role="assistant", content=[{"type": "output_text", "text": "flex を使います。"}]),
+            item(4, type="message", role="user", content=[{"type": "input_text", "text": "<heartbeat>\ntick\n</heartbeat>"}]),
+            item(5, type="message", role="user", content=[{"type": "input_text", "text": "テストも流して"}]),
+            item(6, type="function_call", name="shell", call_id="t1", arguments=json.dumps({"command": ["bash", "-lc", "npm test"]})),
+            item(7, type="function_call_output", call_id="t1", output=json.dumps({"output": "", "metadata": {"exit_code": 1}})),
+            item(8, type="message", role="assistant", content=[{"type": "output_text", "text": "失敗しました。"}]),
+        ])
+        pair_indexed = rollout(CODEX_PAIR_INDEXED, "indexed half of a pair")
+        rollout(CODEX_PAIR_UNINDEXED, "unindexed half of a pair")
+        # A rollout whose file name carries the thread id and then a second id.
+        write_jsonl(os.path.join(day, "rollout-2026-01-03T02-00-00-%s_%s.jsonl" % (CODEX_REPLACED_THREAD, CODEX_REPLACED_LOG)), [
+            {"timestamp": "2026-01-03T02:00:00Z", "type": "session_meta", "payload": {"id": CODEX_REPLACED_THREAD}},
+            item(1, type="message", role="user", content=[{"type": "input_text", "text": "置換後のログ"}]),
+            item(2, type="message", role="user",
+                 content=[{"type": "input_text", "text": "<heartbeat-monitor> の使い方を教えて"}]),
+            item(3, type="message", role="assistant", content=[{"type": "output_text", "text": "説明します。"}]),
+        ])
+        linked = cls.build_codex_linked_logs(day, os.path.join(home, "archived_sessions"))
         sub_rollout = rollout(CODEX_SUB_ID, "Fix parser in the subagent")
         twin_a = rollout(CODEX_TWIN_A, "first twin")
         twin_b = rollout(CODEX_TWIN_B, "second twin")
@@ -264,12 +407,65 @@ class StoreFixture(unittest.TestCase):
             (CODEX_TWIN_A, twin_a, "Fix parser", "first twin", "first twin", "/work/beta", 1767323046, 0, "cli"),
             (CODEX_TWIN_B, twin_b, "Fix parser", "second twin", "second twin", "/work/beta", 1767323047, 1, "cli"),
             (CODEX_MIX_ID, mixed, None, "パーサを直して", "パーサを直して", "/work/delta", 1767400000, 0, "vscode"),
+            (CODEX_PAIR_INDEXED, pair_indexed, "Pair", "x", "x", "/work/beta", 1767400002, 0, "cli"),
             (CODEX_SUB_ID, sub_rollout, "Fix parser helper", "x", "x", "/work/beta", 1767400001, 0,
              '{"subagent":{"other":"guardian"}}'),
-        ]
+        ] + linked
         con.executemany("insert into threads values (?,?,?,?,?,?,?,?,?)", rows)
         con.commit()
         con.close()
+
+    @classmethod
+    def build_codex_linked_logs(cls, day, archive):
+        """Logs that continue or replace other logs; returns their index rows."""
+
+        def log(folder, hour, name, start, texts, base=None):
+            """One question and one answer per text, with ordinals from start."""
+            payload = {"id": name.split("_")[0]}
+            if base:
+                payload["history_base"] = {"thread_id": base[0], "end_ordinal_exclusive": base[1], "end_byte_offset": 1}
+            records = [{"type": "session_meta", "payload": payload}]
+            for text in texts:
+                for role, said in (("user", text), ("assistant", text + " への回答")):
+                    records.append({"type": "response_item", "payload": {
+                        "type": "message", "role": role, "content": [{"type": "input_text", "text": said}]}})
+            for number, record in enumerate(records):
+                record.update(timestamp="2026-01-05T%02d:00:%02dZ" % (hour, number), ordinal=start + number)
+            path = os.path.join(folder, "rollout-2026-01-05T%02d-00-00-%s.jsonl" % (hour, name))
+            write_jsonl(path, records)
+            return path
+
+        absent = "0fff0000-0000-7000-8000-00000000000a"
+        # One log id for two threads: the thread id has to match as well.
+        second = "0fff0000-0000-7000-8000-00000000000f"
+        parent = log(day, 1, CODEX_PARENT, 0, ["親の質問", "分岐後に親だけでした質問"])  # ordinals 0-4
+        first = log(day, 2, CODEX_CHAIN, 3, ["子の質問", "取り消した質問"], (CODEX_PARENT, 3))  # 3-7
+        if can_zst():
+            compress_zst(first)
+        chain = log(archive, 3, CODEX_CHAIN + "_" + CODEX_CHAIN_LOG, 6, ["書き直した質問"], (CODEX_CHAIN, 6))
+        log(day, 4, CODEX_REBRANCH, 2, ["さらに前から分岐"], (CODEX_CHAIN, 2))  # before CHAIN's own records
+        log(day, 4, CODEX_BASE_GONE, 5, ["前半のない質問"], (absent, 5))
+        log(day, 4, CODEX_BASE_SHORT, 50, ["前半が短い質問"], (CODEX_PARENT, 50))
+        log(day, 4, CODEX_BASE_LOOP, 3, ["自分を指す質問"], (CODEX_BASE_LOOP, 3))
+        log(day, 5, CODEX_MOVED, 0, ["置換前の本文"])
+        moved = log(archive, 6, CODEX_MOVED + "_" + second, 0, ["置換後の本文"])
+        log(day, 5, CODEX_LOST, 0, ["置換前の本文"])
+        log(archive, 5, CODEX_TWO_LOGS, 0, ["置換前の本文"])
+        log(day, 6, CODEX_TWO_LOGS + "_" + second, 0, ["置換後の本文"])
+        cls.chain_path, cls.moved_path = chain, moved
+        cls.chain_bases = [parent, first + ".zst" if can_zst() else first]
+
+        def row(sid, path, age):
+            return (sid, path, "Linked %s" % sid[:4], "x", "x", "/work/linked", 1767400100 + age, 0, "cli")
+
+        # The index still points at the folder each replacement was in before.
+        return [
+            row(CODEX_PARENT, parent, 0),
+            row(CODEX_CHAIN, os.path.join(day, os.path.basename(chain)), 1),
+            row(CODEX_MOVED, os.path.join(day, os.path.basename(moved)), 2),
+            row(CODEX_LOST, os.path.join(day, "rollout-2026-01-05T06-00-00-%s_%s.jsonl" % (
+                CODEX_LOST, "0fff0000-0000-7000-8000-0000000000ff")), 3),
+        ]
 
     @classmethod
     def build_antigravity(cls):
@@ -320,6 +516,7 @@ class StoreFixture(unittest.TestCase):
         con = sqlite3.connect(os.path.join(root, "conversation_summaries.db"))
         con.execute("create table conversation_summaries (conversation_id text primary key, title text, workspace_uris text)")
         con.execute("insert into conversation_summaries values (?,?,?)", (AGY_ID, "開発計画の策定", '["file:///work/gamma"]'))
+        con.execute("insert into conversation_summaries values (?,?,?)", (AGY_MIX_ID, "Straße plan", ""))
         con.commit()
         con.close()
 
@@ -329,8 +526,8 @@ class StoreFixture(unittest.TestCase):
         with open(os.path.join(root, "annotations", AGY_NO_DB_ID + ".pbtxt"), "w", encoding="utf-8") as handle:
             handle.write('title:"%s"  last_user_view_time:{seconds:1}' % escaped)
 
-    def run_cli(self, *argv):
-        return run_binary(argv) if BIN else run_python(argv)
+    def run_cli(self, *argv, cwd=None):
+        return run_binary(argv, cwd) if BIN else run_python(argv, cwd)
 
 
 class ClaudeTests(StoreFixture):
@@ -481,6 +678,1127 @@ class AntigravityTests(StoreFixture):
             self.assertEqual(lines[end], "", entry)
 
 
+class ReviewFindingTests(StoreFixture):
+    """One test per defect found in review; each states what must survive."""
+
+    def written_path(self, out):
+        return out.split("written to:\n", 1)[1].split("\n", 1)[0]
+
+    def brain(self, cid):
+        return os.path.join(self.env["SESSION_READER_ANTIGRAVITY_DIR"], "brain", cid, ".system_generated", "logs", "transcript_full.jsonl")
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_default_output_files_do_not_collide_and_are_private(self):
+        # Same file name, and ids that share their first eight characters.
+        for first, second in ((self.brain(AGY_ID), self.brain(AGY_MIX_ID)), (CODEX_TWIN_A, CODEX_TWIN_B)):
+            paths = []
+            for ref in (first, second):
+                code, out, err = self.run_cli(ref, "--inline-limit", "10")
+                self.assertEqual(code, 0, err)
+                paths.append(self.written_path(out))
+            self.assertNotEqual(paths[0], paths[1])
+            for path in paths:
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o700)
+        with open(paths[0], encoding="utf-8") as handle:
+            self.assertIn("first twin", handle.read())
+
+    def conversation(self, cid, texts):
+        steps = []
+        for number, text in enumerate(texts):
+            steps.append({"step_index": 2 * number, "type": "USER_INPUT", "created_at": "2026-01-04T00:00:00Z", "content": text})
+            steps.append({"step_index": 2 * number + 1, "type": "PLANNER_RESPONSE", "created_at": "2026-01-04T00:00:01Z",
+                          "content": "answer to " + text})
+        write_jsonl(self.brain(cid), steps)
+        return self.brain(cid)
+
+    def test_same_relative_path_from_two_folders_does_not_collide(self):
+        first = self.conversation("aaaa0000-0000-4000-8000-000000000001", ["first conversation"])
+        second = self.conversation("aaaa0000-0000-4000-8000-000000000002", ["second conversation"])
+        paths = []
+        for path in (first, second):
+            code, out, err = self.run_cli("transcript_full.jsonl", "--inline-limit", "10", cwd=os.path.dirname(path))
+            self.assertEqual(code, 0, err)
+            paths.append(self.written_path(out))
+        self.assertNotEqual(paths[0], paths[1])
+        with open(paths[0], encoding="utf-8") as handle:
+            self.assertIn("first conversation", handle.read())
+
+    def test_earlier_output_survives_a_reread_of_a_growing_session(self):
+        cid = "aaaa0000-0000-4000-8000-000000000003"
+        self.conversation(cid, ["turn one"])
+        _, out, _ = self.run_cli(cid, "--tail", "1", "--inline-limit", "10")
+        earlier = self.written_path(out)
+        self.conversation(cid, ["turn one", "turn two"])
+        _, out, _ = self.run_cli(cid, "--tail", "1", "--inline-limit", "10")
+        self.assertNotEqual(earlier, self.written_path(out))
+        with open(earlier, encoding="utf-8") as handle:
+            self.assertIn("answer to turn one", handle.read())
+        _, again, _ = self.run_cli(cid, "--tail", "1", "--inline-limit", "10")
+        self.assertEqual(self.written_path(out), self.written_path(again))  # same content, same file
+
+    @unittest.skipIf(os.name == "nt", "hard links")
+    def test_out_must_not_be_a_hard_link_to_the_transcript(self):
+        cid = "aaaa0000-0000-4000-8000-000000000004"
+        path = self.conversation(cid, ["linked"])
+        alias = os.path.join(self.root, "alias.md")
+        os.link(path, alias)
+        with open(path, "rb") as handle:
+            before = handle.read()
+        code, _, err = self.run_cli(cid, "--out", alias)
+        self.assertEqual(code, sr.EXIT_ERROR)
+        self.assertIn("--out points at the transcript being read", err)
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_id_prefix_counts_threads_the_index_lacks(self):
+        code, out, _ = self.run_cli("resolve", "0bbb0000", "--json")
+        self.assertEqual(code, sr.EXIT_AMBIGUOUS)
+        self.assertEqual({s["id"] for s in json.loads(out)["sessions"]}, {CODEX_PAIR_INDEXED, CODEX_PAIR_UNINDEXED})
+        code, _, err = self.run_cli("0bbb0000")
+        self.assertEqual(code, sr.EXIT_AMBIGUOUS)
+        self.assertIn(CODEX_PAIR_UNINDEXED, err)
+
+    def test_thread_id_comes_from_the_rollout_not_the_last_id_in_its_name(self):
+        code, out, _ = self.run_cli("resolve", CODEX_REPLACED_THREAD, "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [CODEX_REPLACED_THREAD])
+        code, _, _ = self.run_cli("resolve", CODEX_REPLACED_LOG)
+        self.assertEqual(code, sr.EXIT_NOT_FOUND)
+
+    def test_tag_that_only_starts_like_an_injected_one_is_kept(self):
+        code, out, err = self.run_cli(CODEX_REPLACED_THREAD)
+        self.assertEqual(code, 0, err)
+        self.assertIn("<heartbeat-monitor> の使い方を教えて", out)
+        self.assertIn("### User", out)
+
+    @unittest.skipUnless(can_zst(), "needs zstd support to build the fixture")
+    def test_truncated_compressed_rollout_is_an_error(self):
+        sid = "0eee0000-0000-7000-8000-000000000001"
+        path = os.path.join(self.env["CODEX_HOME"], "sessions", "2026", "01", "02", "rollout-2026-01-03T03-00-00-%s.jsonl" % sid)
+        records = [{"type": "response_item", "payload": {"type": "message", "role": role,
+                                                         "content": [{"type": "input_text", "text": "%s %d " % (role, n) + os.urandom(400).hex()}]}}
+                   for n in range(40) for role in ("user", "assistant")]
+        write_jsonl(path, records)
+        compress_zst(path)
+        with open(path + ".zst", "rb") as handle:
+            whole = handle.read()
+        with open(path + ".zst", "wb") as handle:
+            handle.write(whole[: len(whole) // 2])
+        try:
+            code, out, err = self.run_cli(sid, "--stdout")
+        finally:
+            os.remove(path + ".zst")
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("cannot decompress", err)
+
+    def test_subagent_transcript_with_a_stray_main_record(self):
+        path = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID, "subagents", "agent-def.jsonl")
+        code, out, err = self.run_cli(path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("子への別の依頼", out)
+        self.assertIn("子の別の回答", out)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_unreadable_folder_is_an_error_not_a_miss(self):
+        hidden = "99999999-9999-4999-8999-999999999999"
+        folder = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-locked")
+        write_jsonl(os.path.join(folder, hidden + ".jsonl"), [{"type": "user", "sessionId": hidden, "message": {"role": "user", "content": "x"}}])
+        os.chmod(folder, 0)
+        try:
+            results = [self.run_cli(hidden), self.run_cli("resolve", hidden)]
+            listed = self.run_cli("list", "--query", "Tokenizer", "--json")
+        finally:
+            os.chmod(folder, 0o700)
+            shutil.rmtree(folder)
+        for code, out, err in results:
+            self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+            self.assertIn("cannot read " + folder, err)
+        self.assertEqual(listed[0], 0)  # what can be read is still listed
+
+    def test_out_must_not_be_the_transcript(self):
+        path = self.brain(AGY_ID)
+        with open(path, "rb") as handle:
+            before = handle.read()
+        code, out, err = self.run_cli(AGY_ID, "--out", path)
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("--out points at the transcript being read", err)
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_failed_write_is_an_error(self):
+        code, out, err = self.run_cli(AGY_ID, "--out", self.root)
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("cannot write the transcript", err)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_unreadable_transcript_is_an_error_not_a_miss(self):
+        locked = "88888888-8888-4888-8888-888888888888"
+        path = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", locked + ".jsonl")
+        write_jsonl(path, [{"type": "user", "sessionId": locked, "message": {"role": "user", "content": "x"}}])
+        os.chmod(path, 0)
+        try:
+            code, out, err = self.run_cli(locked)
+        finally:
+            os.remove(path)
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("cannot read " + path, err)
+
+    def test_user_message_starting_with_a_tag_is_kept(self):
+        code, out, err = self.run_cli(CODEX_UNINDEXED_ID)
+        self.assertEqual(code, 0, err)  # found by id although the index has no row for it
+        self.assertIn("<div>この要素を中央に寄せたい</div>", out)
+        self.assertNotIn("environment_context", out)
+        self.assertNotIn("heartbeat", out)
+        self.assertIn("turns: all 2", out)
+        self.assertLess(out.index("<div>"), out.index("flex を使います。"))
+
+    def test_failed_command_is_visible(self):
+        _, out, _ = self.run_cli(CODEX_UNINDEXED_ID)
+        self.assertIn("- → shell: npm test  (exit 1, output 0 chars, not shown)", out)
+        _, out, _ = self.run_cli(CODEX_UNINDEXED_ID, "--detail", "tools")
+        self.assertIn("- → shell: npm test\n  [exit code 1]", out)
+        _, out, _ = self.run_cli(CODEX_UNINDEXED_ID, "--detail", "full")
+        self.assertIn("  [exit code 1]\n\n失敗しました。", out)
+        _, out, _ = self.run_cli(CODEX_TWIN_A, "--detail", "tools")
+        self.assertIn("  [exit code 0]", out)
+        _, out, _ = self.run_cli(CODEX_TWIN_A)
+        self.assertIn("- → shell: cargo test  (output 300 chars, not shown)", out)
+
+    def test_turn_numbers_do_not_depend_on_detail(self):
+        for detail in ("dialogue", "tools", "full"):
+            code, out, _ = self.run_cli(CLAUDE_THINK_ID, "--detail", detail)
+            self.assertEqual(code, 0)
+            self.assertIn("turns: all 2", out, detail)
+            _, second, _ = self.run_cli(CLAUDE_THINK_ID, "--detail", detail, "--turns", "2")
+            self.assertIn("質問B", second, detail)
+            self.assertIn("回答B", second, detail)
+            self.assertNotIn("### User\n\n質問A", second, detail)
+
+    def test_subagent_transcript_by_path(self):
+        path = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID, "subagents", "agent-abc.jsonl")
+        code, out, err = self.run_cli(path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("子への依頼", out)
+        self.assertIn("子の回答", out)
+        self.assertIn("turns: all 1", out)
+        _, parent, _ = self.run_cli(CLAUDE_ID)
+        self.assertNotIn("sidechain chatter", parent)
+
+    def test_moved_session_is_found_by_current_and_original_folder(self):
+        for folder in ("moved", "alpha"):
+            _, out, _ = self.run_cli("list", "--query", "Tokenizer", "--cwd", folder, "--json")
+            self.assertEqual([(s["id"], s["cwd"]) for s in json.loads(out)], [(CLAUDE_ID, "/work/moved")], folder)
+
+    def test_names_match_across_case_folding(self):
+        for spelling in ("STRASSE PLAN", "STRAẞE plan", "straße Plan"):
+            code, out, err = self.run_cli("resolve", spelling, "--json")
+            self.assertEqual(code, 0, spelling + err)
+            self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [AGY_MIX_ID])
+
+    def assert_out_refused(self, ref, target, message, file=None):
+        file = file or target  # what must stay, when `target` spells it oddly
+        with open(file, "rb") as handle:
+            before = handle.read()
+        try:
+            code, out, err = self.run_cli(ref, "--out", target)
+            with open(file, "rb") as handle:
+                after = handle.read()
+        finally:
+            with open(file, "wb") as handle:  # the store is shared by the other tests
+                handle.write(before)
+        self.assertEqual(after, before, target)
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""), target)
+        self.assertIn(message, err)
+
+    def test_out_must_not_be_a_log_the_conversation_continues(self):
+        for path in self.chain_bases:
+            self.assert_out_refused(CODEX_CHAIN, path, "--out points at")
+        # Outside the stores too, when a log was read by path.
+        copied = os.path.join(self.root, os.path.basename(self.chain_path))
+        shutil.copyfile(self.chain_path, copied)
+        self.assert_out_refused(copied, copied, "--out points at the transcript being read")
+
+    @unittest.skipIf(os.name == "nt", "hard links")
+    def test_out_must_not_be_a_hard_link_to_a_log_the_conversation_continues(self):
+        alias = os.path.join(self.root, "parent-alias.md")
+        os.link(self.chain_bases[0], alias)
+        self.assert_out_refused(CODEX_CHAIN, alias, "--out points at the transcript being read")
+
+    def test_out_never_replaces_a_file_of_the_stores(self):
+        other = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID + ".jsonl")
+        index = os.path.join(self.env["CODEX_HOME"], "state_5.sqlite")
+        summaries = os.path.join(self.env["SESSION_READER_ANTIGRAVITY_DIR"], "conversation_summaries.db")
+        for target in (other, index, summaries):
+            self.assert_out_refused(CODEX_TWIN_A, target, "--out points at a file of the session stores")
+        if os.name != "nt":
+            link = os.path.join(self.root, "to-index")
+            os.symlink(index, link)
+            self.assert_out_refused(CODEX_TWIN_A, link, "--out points at a file of the session stores")
+        upper = os.path.join(os.path.dirname(index).replace("codex", "CODEX"), os.path.basename(index))
+        if os.path.exists(upper):  # a case-insensitive file system
+            self.assert_out_refused(CODEX_TWIN_A, upper, "--out points at a file of the session stores")
+        # A new file there replaces nothing.
+        new = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "copy.md")
+        code, _, err = self.run_cli(CODEX_TWIN_A, "--out", new)
+        os.remove(new)
+        self.assertEqual(code, 0, err)
+
+    @contextlib.contextmanager
+    def empty_stores(self):
+        """Stores of their own, for tests that change how they are laid out."""
+        place = tempfile.mkdtemp(prefix="session-reader-links-")
+        try:
+            with mock.patch.dict(os.environ, {
+                key: os.path.join(place, os.path.basename(root)) for key, root in self.env.items() if key != "TMPDIR"
+            }):
+                log = os.path.join(place, "rollout-2026-11-29T09-00-00-%s.jsonl" % CODEX_TWIN_A)
+                write_jsonl(log, [{"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}}])
+                yield place, log
+        finally:
+            shutil.rmtree(place)
+
+    @unittest.skipIf(os.name == "nt", "symlinks; Windows itself collapses ..")
+    def test_out_is_reported_as_the_path_that_was_written(self):
+        with self.empty_stores() as (place, log):
+            place = os.path.realpath(place)
+            cwd = os.path.join(place, "cwd")
+            for folder in (cwd, os.path.join(place, "elsewhere", "inner")):
+                os.makedirs(folder)
+            os.symlink(os.path.join(place, "elsewhere", "inner"), os.path.join(cwd, "link"))
+            for given, reported in (
+                ("a.md", cwd + "/a.md"),
+                ("./new//./b.md", cwd + "/new/b.md"),
+                ("../c.md", cwd + "/../c.md"),
+                # Not cwd/d.md: the parent of what the link leads to.
+                ("link/../d.md", cwd + "/link/../d.md"),
+                (place + "/./e//../cwd/f.md", place + "/e/../cwd/f.md"),
+                ("/" + cwd + "/g.md", "/" + cwd + "/g.md"),
+                ("//" + cwd + "/h.md", cwd + "/h.md"),
+            ):
+                with self.subTest(out=given):
+                    os.makedirs(os.path.join(place, "e"), exist_ok=True)
+                    code, out, err = self.run_cli(log, "--out", given, cwd=cwd)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("written to:\n%s\n" % reported, out)
+                    self.assertTrue(os.path.isfile(reported), reported)
+
+    def test_out_never_replaces_a_log_however_its_path_is_spelled(self):
+        with self.empty_stores() as (place, log):
+            name = os.path.basename(log)
+            folder = os.path.join(place, "codex", "archived_sessions")
+            os.makedirs(folder)
+            logs = [os.path.join(folder, name), os.path.join(folder, name.replace(CODEX_TWIN_A, CODEX_TWIN_B))]
+            for path in logs:
+                shutil.copyfile(log, path)
+            for path in logs:
+                for suffix in ("/", "//", "/.", "/./", "/../" + os.path.basename(path)):
+                    with self.subTest(suffix=suffix, read=path == logs[0]):
+                        self.assert_out_refused(logs[0], path + suffix, "", file=path)
+                # Were the folder made, the path would lead back to the log.
+                with self.subTest(suffix="new/..", read=path == logs[0]):
+                    target = os.path.join(folder, "new", "..", os.path.basename(path))
+                    self.assert_out_refused(logs[0], target, "cannot write the transcript", file=path)
+                    self.assertFalse(os.path.exists(os.path.join(folder, "new")))
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_a_log_through_a_link_to_a_folder_of_the_stores(self):
+        with self.empty_stores() as (place, log):
+            folder = os.path.join(place, "codex", "sessions", "2026", "11", "29")
+            os.makedirs(folder)
+            other = os.path.join(folder, "rollout-x.jsonl")
+            shutil.copyfile(log, other)
+            os.symlink(os.path.dirname(folder), os.path.join(place, "month"))
+            target = os.path.join(place, "month", "29", "rollout-x.jsonl")
+            self.assert_out_refused(log, target, "--out points at a file of the session stores")
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_a_log_through_a_link_with_an_odd_target(self):
+        with self.empty_stores() as (place, log):
+            alias = os.path.join(place, "alias.md")
+            name = os.path.basename(log)
+            for text in (name, name + "/", name + "/.", name + "/../" + name, "new/../" + name):
+                with self.subTest(text=text):
+                    os.symlink(text, alias)
+                    try:
+                        self.assert_out_refused(log, alias, "", file=log)
+                    finally:
+                        os.remove(alias)
+
+    def test_out_refused_for_its_path_leaves_no_folder_behind(self):
+        with self.empty_stores() as (place, log):
+            os.mkdir(os.path.join(place, "folder"))
+            with open(os.path.join(place, "file.md"), "w") as handle:
+                handle.write("old")
+            before = sorted(os.walk(place))
+            for target in (
+                "new/", "new/.", "new/..", ".", "..", "folder", "file.md/", "file.md/x", "file.md/../x",
+                "new/a/", "new/a/.", "new/a/..",
+            ) + (() if os.name == "nt" else (  # Windows drops the .. first
+                # The system would not open these either: there is no `new`.
+                "new/../x.md", "new/../folder", "new/../file.md", "new/a/../x.md", "new/a/../../file.md",
+                "a/b/../../file.md/x", "folder/new/../../file.md",
+            )):
+                with self.subTest(out=target):
+                    code, out, err = self.run_cli(log, "--out", target, cwd=place)
+                    self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+                    self.assertIn("cannot write the transcript to %s;" % target, err)
+                    self.assertEqual(sorted(os.walk(place)), before)
+                    with open(os.path.join(place, "file.md")) as handle:
+                        self.assertEqual(handle.read(), "old")
+
+    def test_out_whose_writing_fails_leaves_no_folder_behind(self):
+        long = "x" * 256  # longer than any file system here allows
+        for target in (
+            long, "new/" + long, "new/a/" + long, "new/%s/o.md" % long, "new/a/%s/b/o.md" % long,
+            "folder/" + long, "folder/new/" + long, "full/new/" + long,
+            "/".join(["p" * 200] * 30) + "/o.md",  # each name is fine, the path is not
+        ):
+            with self.subTest(out=target[:30]), self.empty_stores() as (place, log):
+                for folder in ("folder", "full"):
+                    os.mkdir(os.path.join(place, folder))
+                with open(os.path.join(place, "full", "file.md"), "w") as handle:
+                    handle.write("old")
+                before = sorted(os.walk(place))
+                code, out, err = self.run_cli(log, "--out", target, cwd=place)
+                self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+                self.assertIn("cannot write the transcript to %s;" % target, err)
+                self.assertEqual(sorted(os.walk(place)), before)
+
+    def run_process(self, argv, cwd, prepare):
+        """The command as a process of its own, with limits a test run must not have."""
+        command = [BIN] if BIN else [sys.executable, SCRIPT]
+        done = subprocess.run(command + argv, capture_output=True, encoding="utf-8", cwd=cwd, preexec_fn=prepare)
+        return done.returncode, done.stdout, done.stderr
+
+    @unittest.skipIf(os.name == "nt", "needs resource limits")
+    def test_out_that_runs_out_of_space_leaves_nothing_behind(self):
+        import resource
+
+        def limit():  # as `ulimit -f` does, so the signal it sends keeps its default
+            resource.setrlimit(resource.RLIMIT_FSIZE, (100, 100))
+
+        for target in ("new/o.md", "new/a/b/o.md", "o.md", "file.md"):
+            with self.subTest(out=target), self.empty_stores() as (place, log):
+                with open(os.path.join(place, "file.md"), "w") as handle:
+                    handle.write("old")
+                before = sorted(os.walk(place))
+                code, out, err = self.run_process([log, "--out", target], place, limit)
+                self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+                self.assertIn("cannot write the transcript to %s;" % target, err)
+                self.assertEqual(sorted(os.walk(place)), before)
+                with open(os.path.join(place, "file.md")) as handle:
+                    self.assertEqual(handle.read(), "old")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_out_in_folders_that_cannot_be_used_once_made_leaves_none(self):
+        for target in ("new/o.md", "new/a/o.md"):
+            for mask in (0o777, 0o300):
+                with self.subTest(out=target, mask=mask), self.empty_stores() as (place, log):
+                    new = os.path.join(place, "new")
+                    code, _, err = self.run_process([log, "--out", target], place, lambda: os.umask(mask))
+                    left = os.path.lexists(new)
+                    if left:
+                        os.chmod(new, 0o700)  # so that it can be removed
+                    self.assertEqual((code, left), (sr.EXIT_ERROR, False), err)
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_every_folder_made_for_out_is_private(self):
+        with self.empty_stores() as (place, log):
+            os.mkdir(os.path.join(place, "folder"))
+            os.chmod(os.path.join(place, "folder"), 0o755)
+            code, _, err = self.run_process([log, "--out", "folder/a/b/c/o.md"], place, lambda: os.umask(0o022))
+            self.assertEqual(code, 0, err)
+            modes = {
+                name: os.stat(os.path.join(place, name)).st_mode & 0o777
+                for name in ("folder", "folder/a", "folder/a/b", "folder/a/b/c", "folder/a/b/c/o.md")
+            }
+            self.assertEqual(modes, {
+                "folder": 0o755, "folder/a": 0o700, "folder/a/b": 0o700, "folder/a/b/c": 0o700,
+                "folder/a/b/c/o.md": 0o600,
+            })
+
+    def test_out_makes_missing_folders_only_once_it_may_write(self):
+        with self.empty_stores() as (place, log):
+            code, _, err = self.run_cli(log, "--out", os.path.join(place, "new", "deep", "a.md"))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.isfile(os.path.join(place, "new", "deep", "a.md")))
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_a_file_behind_a_link_in_the_stores(self):
+        cases = [  # store, what is a link in it, a file in or behind that link
+            ("codex", "sessions", "2026/11/29/rollout-x.jsonl"),
+            ("codex", "sessions/2026", "11/29/rollout-x.jsonl"),
+            ("codex", "sessions/2026/11/29/rollout-x.jsonl", ""),
+            ("codex", "archived_sessions", "rollout-x.jsonl"),
+            ("codex", "state_5.sqlite", ""),
+            ("codex", "session_index.jsonl", ""),
+            ("claude", "projects", "-work/a.jsonl"),
+            ("claude", "projects/-work", "a/subagents/agent-1.jsonl"),
+            ("claude", "projects/-work/a/subagents", "agent-1.jsonl"),
+            ("claude-desktop", "claude-code-sessions", "x/y/local_1.json"),
+            ("antigravity", "brain", "c/.system_generated/logs/transcript.jsonl"),
+            ("antigravity", "brain/c", ".system_generated/logs/transcript_full.jsonl"),
+            ("antigravity", "brain/c/.system_generated", "logs/transcript_full.jsonl"),
+            ("antigravity", "annotations", "c.pbtxt"),
+            ("antigravity", "conversation_summaries.db", ""),
+            # A single file.
+            ("codex", "archived_sessions/rollout-x.jsonl.zst", ""),
+            ("claude", "projects/-work/a.jsonl", ""),
+            ("claude", "projects/-work/a/subagents/agent-1.jsonl", ""),
+            ("claude-desktop", "claude-code-sessions/x/y/local_1.json", ""),
+            ("antigravity", "brain/c/.system_generated/logs/transcript_full.jsonl", ""),
+            ("antigravity", "brain/c/.system_generated/logs/transcript.jsonl", ""),
+            ("antigravity", "annotations/c.pbtxt", ""),
+        ]
+        for store, linked, inside in cases:
+            with self.subTest(link=store + "/" + linked), self.empty_stores() as (place, log):
+                link = os.path.join(place, store, linked)
+                disk = os.path.join(place, "disk", "moved")
+                real = os.path.join(disk, inside) if inside else disk
+                os.makedirs(os.path.dirname(real))
+                with open(real, "w") as handle:
+                    handle.write("irreplaceable")
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                os.symlink(disk, link)
+                alias = os.path.join(place, "alias.md")
+                os.symlink(real, alias)
+                for target in (os.path.join(link, inside) if inside else link, real, alias):
+                    self.assert_out_refused(log, target, "--out points at a file of the session stores")
+
+    @unittest.skipIf(os.name == "nt", "hard links")
+    def test_out_may_replace_another_name_of_a_log_and_leave_the_log_alone(self):
+        with self.empty_stores() as (place, log):
+            other = os.path.join(place, "codex", "archived_sessions", os.path.basename(log))
+            os.makedirs(os.path.dirname(other))
+            shutil.copyfile(log, other)
+            with open(other) as handle:
+                before = handle.read()
+            alias = os.path.join(place, "alias.md")
+            os.link(other, alias)
+            code, _, err = self.run_cli(log, "--out", alias)
+            self.assertEqual(code, 0, err)
+            with open(other) as handle:
+                self.assertEqual(handle.read(), before)
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_a_linked_title_that_is_read(self):
+        with self.empty_stores() as (place, log):
+            project = os.path.join(place, "claude", "projects", "-work")
+            write_jsonl(os.path.join(project, CLAUDE_ID + ".jsonl"), [
+                {"type": "user", "message": {"role": "user", "content": "hello"}}])
+            real = os.path.join(place, "disk", "title.json")
+            write_jsonl(real, [{"customTitle": "Title on another disk"}])
+            title = os.path.join(project, CLAUDE_ID, "custom-title.json")
+            os.makedirs(os.path.dirname(title))
+            os.symlink(real, title)
+            code, _, err = self.run_cli("resolve", "Title on another disk")
+            self.assertEqual(code, 0, err)
+            for target in (title, real):
+                self.assert_out_refused(log, target, "--out points at a file of the session stores")
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_what_is_kept_beside_a_log(self):
+        with self.empty_stores() as (place, log):
+            project = os.path.join(place, "claude", "projects", "-work")
+            write_jsonl(os.path.join(project, CLAUDE_ID + ".jsonl"), [{"type": "user"}])
+            kept = os.path.join(place, "disk", "moved", "tool-results", "1.txt")
+            write_jsonl(kept, [{}])
+            os.symlink(os.path.join(place, "disk", "moved"), os.path.join(project, CLAUDE_ID))
+            self.assert_out_refused(log, kept, "--out points at a file of the session stores")
+
+    def index_codex(self, path, rollout):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        con = sqlite3.connect(path)
+        self.addCleanup(con.close)
+        con.execute("pragma journal_mode=wal")
+        con.execute("create table threads (id text, rollout_path text, name text)")
+        con.execute("insert into threads values (?, ?, 'Indexed name')", (CODEX_TWIN_B, rollout))
+        con.commit()
+        return con
+
+    def test_out_never_replaces_a_log_the_index_names_outside_the_stores(self):
+        for suffix in ("", ".zst"):  # the index keeps the name a log had before it was compressed
+            with self.subTest(suffix=suffix), self.empty_stores() as (place, log):
+                outside = os.path.join(place, "old-home", "rollout-2026-11-29T09-00-00-%s.jsonl" % CODEX_TWIN_B)
+                os.makedirs(os.path.dirname(outside))
+                shutil.copyfile(log, outside + suffix)
+                self.index_codex(os.path.join(place, "codex", "state_5.sqlite"), outside).close()
+                code, out, err = self.run_cli("resolve", "Indexed name", "--json")
+                self.assertEqual([s["path"] for s in json.loads(out)["sessions"]], [outside + suffix], err)
+                self.assert_out_refused(log, outside + suffix, "--out points at a file of the session stores")
+                # Only the log: the folder around it is not a store.
+                beside = os.path.join(os.path.dirname(outside), "notes.md")
+                with open(beside, "w") as handle:
+                    handle.write("old")
+                code, _, err = self.run_cli(log, "--out", beside)
+                self.assertEqual(code, 0, err)
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_a_log_the_index_names_behind_a_link(self):
+        with self.empty_stores() as (place, log):
+            disk = os.path.join(place, "disk")
+            os.makedirs(disk)
+            os.makedirs(os.path.join(place, "codex"))
+            os.symlink(disk, os.path.join(place, "codex", "old"))
+            name = "rollout-2026-11-29T09-00-00-%s.jsonl" % CODEX_TWIN_B
+            shutil.copyfile(log, os.path.join(disk, name))
+            self.index_codex(
+                os.path.join(place, "codex", "state_5.sqlite"), os.path.join(place, "codex", "old", name)).close()
+            self.assertEqual(self.run_cli("resolve", "Indexed name")[0], 0)
+            self.assert_out_refused(
+                log, os.path.join(disk, name), "--out points at a file of the session stores")
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_the_companions_of_a_linked_index(self):
+        for store, name in (("codex", "state_5.sqlite"), ("antigravity", "conversation_summaries.db")):
+            with self.subTest(store=store), self.empty_stores() as (place, log):
+                real = os.path.join(place, "disk", "moved.db")
+                con = self.index_codex(real, "")
+                os.makedirs(os.path.join(place, store))
+                os.symlink(real, os.path.join(place, store, name))
+                for suffix in ("", "-wal"):
+                    self.assert_out_refused(log, real + suffix, "--out points at a file of the session stores")
+                # SQLite notes in this one that the index is being read.
+                before = os.stat(real + "-shm")
+                code, _, err = self.run_cli(log, "--out", real + "-shm")
+                self.assertEqual(code, sr.EXIT_ERROR)
+                self.assertIn("--out points at a file of the session stores", err)
+                self.assertTrue(os.path.samestat(before, os.stat(real + "-shm")))
+                con.close()
+                with open(real + "-journal", "w") as handle:
+                    handle.write("journal")
+                self.assert_out_refused(log, real + "-journal", "--out points at a file of the session stores")
+
+    def test_out_is_protected_when_the_index_cannot_be_read(self):
+        with self.empty_stores() as (place, log):
+            index = os.path.join(place, "codex", "state_5.sqlite")
+            os.makedirs(os.path.dirname(index))
+            with open(index, "w") as handle:
+                handle.write("not a database")
+            self.assert_out_refused(log, index, "--out points at a file of the session stores")
+            # Looking up what to protect is silent about what cannot be read.
+            free = os.path.join(place, "free.md")
+            shutil.copyfile(log, free)
+            self.assertEqual(self.run_cli(log, "--out", free)[::2], (0, ""))
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_may_replace_a_file_behind_a_link_that_leads_to_no_log(self):
+        for linked in (
+            "codex/sessions/notes", "codex/sessions/2026/notes", "codex/sessions/2026/11/notes",
+            "codex/sessions/2026/11/29/notes", "codex/archived_sessions/notes", "codex/notes",
+            "claude/projects/notes", "claude/projects/-work/notes",
+            "claude/projects/-work/%s/notes" % CLAUDE_ID, "claude/projects/-work/%s/subagents/notes" % CLAUDE_ID,
+            "claude-desktop/claude-code-sessions/notes", "claude-desktop/claude-code-sessions/x/notes",
+            "claude-desktop/claude-code-sessions/x/y/notes", "antigravity/brain/notes",
+            "antigravity/brain/c/.system_generated/notes", "antigravity/brain/c/.system_generated/logs/notes",
+            "antigravity/annotations/notes",
+        ):
+            with self.subTest(link=linked), self.empty_stores() as (place, log):
+                # Real logs around it do not make the link one.
+                write_jsonl(os.path.join(place, "claude", "projects", "-work", CLAUDE_ID + ".jsonl"), [{}])
+                for folder in ("sessions/2026/11/29", "archived_sessions"):
+                    os.makedirs(os.path.join(place, "codex", folder))
+                    shutil.copy(log, os.path.join(place, "codex", folder))
+                write_jsonl(os.path.join(
+                    place, "antigravity/brain/c/.system_generated/logs/transcript_full.jsonl"), [{}])
+                project = os.path.join(place, "project")
+                os.makedirs(project)
+                summary = os.path.join(project, "summary.md")
+                with open(summary, "w") as handle:
+                    handle.write("old")
+                link = os.path.join(place, linked)
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                os.symlink(project, link)
+                code, _, err = self.run_cli(log, "--out", summary)
+                self.assertEqual(code, 0, err)
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_never_replaces_other_files_given_by_a_path_through_the_stores(self):
+        with self.empty_stores() as (place, log):
+            notes = os.path.join(place, "dotfiles", "notes.md")
+            os.makedirs(os.path.dirname(notes))
+            with open(notes, "w") as handle:
+                handle.write("irreplaceable")
+            os.makedirs(os.path.join(place, "claude"))
+            os.symlink(os.path.dirname(notes), os.path.join(place, "claude", "rules"))
+            through = os.path.join(place, "claude", "rules", "notes.md")
+            self.assert_out_refused(log, through, "--out points at a file of the session stores")
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_out_may_replace_files_that_are_not_of_the_stores(self):
+        with self.empty_stores() as (place, log):
+            project = os.path.join(place, "project")
+            scratch = os.path.join(place, "antigravity", "brain", "c", "scratch")
+            for folder in (project, os.path.dirname(scratch), os.path.join(place, "codex")):
+                os.makedirs(folder)
+            # A conversation's own files link to a project; that makes it no store.
+            os.symlink(project, scratch)
+            for target in (
+                os.path.join(project, "notes.md"),
+                # Passing through a store is not being in it.
+                os.path.join(place, "codex", "..", "notes.md"),
+                os.path.join(place, "codex", "..", "project", "notes.md"),
+                os.path.join(scratch, "..", "other.md"),
+            ):
+                real = os.path.realpath(target)
+                with open(real, "w") as handle:
+                    handle.write("old")
+                code, _, err = self.run_cli(log, "--out", target)
+                self.assertEqual(code, 0, target + err)
+                with open(real) as handle:
+                    self.assertIn("hello", handle.read())
+
+    def codex_log(self, number, records):
+        sid = "0fa00000-0000-7000-8000-%012d" % number
+        path = os.path.join(self.env["CODEX_HOME"], "sessions", "2026", "01", "02", "rollout-2026-01-06T00-00-00-%s.jsonl" % sid)
+        write_jsonl(path, records)
+        self.addCleanup(os.remove, path)
+        return sid
+
+    def question(self, text, **fields):
+        return dict({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}, **fields)
+
+    def test_unreadable_history_base_is_stated(self):
+        for number, base in enumerate((
+            {"thread_id": CODEX_PARENT}, {"thread_id": "not-an-id", "end_ordinal_exclusive": 3},
+            {"log_id": CODEX_PARENT, "end_ordinal_exclusive": 3}, "x", 3, [], {}, False,
+            {"thread_id": CODEX_PARENT, "end_ordinal_exclusive": "3"},
+            {"thread_id": CODEX_PARENT, "end_ordinal_exclusive": -1},
+        )):
+            sid = self.codex_log(number, [
+                {"type": "session_meta", "ordinal": 3, "payload": {"id": "x", "history_base": base}}, self.question("本文", ordinal=4)])
+            code, out, err = self.run_cli(sid, "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertIn("本文", out)
+            self.assertIn("a history_base this version cannot read", out, base)
+            self.assertIn("(earlier history missing)", out, base)
+        sid = self.codex_log(50, [{"type": "session_meta", "ordinal": 0, "payload": {"history_base": None}}, self.question("本文", ordinal=1)])
+        self.assertNotIn("missing", self.run_cli(sid, "--stdout")[1])
+
+    def test_gap_between_logs_is_stated(self):
+        base = {"thread_id": CODEX_PARENT, "end_ordinal_exclusive": 3}
+        for number, (start, payload, expected) in enumerate(((9, {"history_base": base}, 3), (2, {"history_base": base}, 3), (9, {}, 0))):
+            sid = self.codex_log(number, [{"type": "session_meta", "ordinal": start, "payload": payload}, self.question("本文", ordinal=start + 1)])
+            code, out, err = self.run_cli(sid, "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertIn("starts at record %d, not %d" % (start, expected), out)
+            self.assertIn("(earlier history missing)", out)
+            self.assertEqual("親の質問" in out, bool(payload))
+        # A gap later than the branch point loses nothing.
+        middle = self.codex_log(60, [{"type": "session_meta", "ordinal": 9, "payload": {"history_base": base}}])
+        sid = self.codex_log(61, [
+            {"type": "session_meta", "ordinal": 2, "payload": {"history_base": {"thread_id": middle, "end_ordinal_exclusive": 2}}},
+            self.question("本文", ordinal=3)])
+        _, out, _ = self.run_cli(sid, "--stdout")
+        self.assertIn("親の質問", out)
+        self.assertNotIn("missing", out)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_unrelated_unreadable_folder_does_not_hide_a_codex_thread(self):
+        locked = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-locked")
+        os.mkdir(locked)
+        os.chmod(locked, 0)
+        try:
+            partial = self.run_cli(CODEX_BASE_GONE, "--stdout")
+            lost = self.run_cli(CODEX_LOST)
+            resolved = self.run_cli("resolve", CODEX_LOST)
+        finally:
+            os.rmdir(locked)
+        self.assertEqual(partial[0], 0, partial[2])
+        self.assertIn("前半のない質問", partial[1])
+        self.assertEqual(lost[0], sr.EXIT_NOT_FOUND, lost[2])
+        self.assertEqual(resolved[0], sr.EXIT_NOT_FOUND, resolved[2])
+
+    def test_resolve_says_when_a_log_is_missing(self):
+        code, out, _ = self.run_cli("resolve", CODEX_LOST, "--json")
+        self.assertEqual(code, sr.EXIT_NOT_FOUND)
+        self.assertEqual([(s["id"], s["path"], s["note"]) for s in json.loads(out)["sessions"]], [(CODEX_LOST, "", "missing")])
+        code, out, _ = self.run_cli("resolve", CODEX_LOST)
+        self.assertEqual(code, sr.EXIT_NOT_FOUND)
+        self.assertIn("[missing]", out)
+        self.assertNotIn("path:", out)
+        code, out, _ = self.run_cli("resolve", "Linked", "--json")  # several matches: each says for itself
+        self.assertEqual(code, sr.EXIT_AMBIGUOUS)
+        self.assertEqual({s["id"]: s["note"] for s in json.loads(out)["sessions"]},
+                         {CODEX_PARENT: "", CODEX_CHAIN: "", CODEX_MOVED: "", CODEX_LOST: "missing"})
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_resolve_does_not_call_an_unreadable_log_missing(self):
+        archive = os.path.join(self.env["CODEX_HOME"], "archived_sessions")
+        os.chmod(archive, 0)
+        try:
+            one = self.run_cli("resolve", CODEX_MOVED)
+            several = self.run_cli("resolve", "Linked", "--json")
+        finally:
+            os.chmod(archive, 0o700)
+        self.assertEqual((one[0], one[1]), (sr.EXIT_ERROR, ""))
+        self.assertIn("cannot read " + archive, one[2])
+        self.assertNotIn("missing", several[1])
+
+    def test_values_of_the_wrong_type_do_not_stop_the_reading(self):
+        for tool in KNOWN_RECORDS:
+            path = write_wrong_types(self.root, tool)
+            for detail in ("dialogue", "full"):
+                code, out, err = self.run_cli(path, "--tool", tool, "--detail", detail, "--stdout")
+                self.assertEqual(code, 0, err)
+                self.assertTrue(out.endswith("残る本文\n"), tool)
+
+    def test_payload_of_the_wrong_type_is_skipped(self):
+        sid = self.codex_log(70, [{"type": kind, "payload": payload} for kind in ("session_meta", "response_item", "event_msg")
+                                  for payload in (["x"], "x", 3, True)] + [self.question("残る本文")])
+        code, out, err = self.run_cli(sid, "--stdout")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.user_texts(out), ["残る本文"])
+
+    def user_texts(self, out):
+        return [block.split("\n\n")[1].strip() for block in out.split("### User")[1:]]
+
+    def test_log_that_continues_another_includes_the_shared_history(self):
+        code, out, err = self.run_cli(CODEX_CHAIN, "--stdout")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.user_texts(out), ["親の質問", "子の質問", "書き直した質問"])
+        self.assertIn("turns: all 3 ·", out)
+        self.assertIn("親の質問 への回答", out)
+        continued = [line for line in out.split("\n") if line.startswith("- continues: ")]
+        self.assertEqual(len(continued), 2)  # oldest first
+        self.assertIn(CODEX_PARENT, continued[0])
+        self.assertTrue(continued[0].endswith("(records before 3)"), continued[0])
+        self.assertTrue(continued[1].endswith("(records before 6)"), continued[1])
+        _, last, _ = self.run_cli(CODEX_CHAIN, "--turns", "3")
+        self.assertEqual(self.user_texts(last), ["書き直した質問"])
+
+    def test_shared_history_ends_at_the_earliest_branch_point(self):
+        code, out, err = self.run_cli(CODEX_REBRANCH, "--stdout")
+        self.assertEqual(code, 0, err)
+        self.assertIn("### User\n\n親の質問\n\nさらに前から分岐\n", out)  # cut before the parent's answer: one turn
+        self.assertNotIn("親の質問 への回答", out)
+        self.assertNotIn("子の質問", out)
+        self.assertNotIn("missing", out)
+
+    def test_missing_shared_history_is_stated(self):
+        for sid, text in ((CODEX_BASE_GONE, "前半のない質問"), (CODEX_BASE_SHORT, "前半が短い質問"), (CODEX_BASE_LOOP, "自分を指す質問")):
+            code, out, err = self.run_cli(sid, "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertIn(text, out)
+            self.assertIn("- warning: earlier history is incomplete", out, sid)
+            self.assertIn("(earlier history missing)", out, sid)
+        self.assertIn("(records before 5) was not found", self.run_cli(CODEX_BASE_GONE, "--stdout")[1])
+        self.assertIn("ends at record 5", self.run_cli(CODEX_BASE_SHORT, "--stdout")[1])
+        self.assertIn("(records before 3) was not found", self.run_cli(CODEX_BASE_LOOP, "--stdout")[1])
+        _, out, _ = self.run_cli(CODEX_CHAIN, "--stdout")
+        self.assertNotIn("missing", out)
+
+    def test_replacement_log_moved_since_it_was_indexed(self):
+        code, out, err = self.run_cli(CODEX_MOVED, "--stdout")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.user_texts(out), ["置換後の本文"])
+        _, out, _ = self.run_cli("resolve", CODEX_MOVED, "--json")
+        self.assertEqual([s["path"] for s in json.loads(out)["sessions"]], [self.moved_path])
+
+    def test_old_log_never_stands_in_for_a_lost_replacement(self):
+        code, out, err = self.run_cli(CODEX_LOST, "--stdout")
+        self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
+        self.assertIn("its rollout file is missing", err)
+
+    def test_unindexed_thread_with_two_logs_is_one_session(self):
+        code, out, err = self.run_cli(CODEX_TWO_LOGS, "--stdout")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.user_texts(out), ["置換後の本文"])
+
+    def test_rollout_read_by_path_has_its_thread_id(self):
+        code, out, _ = self.run_cli("resolve", self.chain_path, "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [CODEX_CHAIN])
+        _, out, _ = self.run_cli(self.chain_path, "--stdout")
+        self.assertEqual(self.user_texts(out), ["親の質問", "子の質問", "書き直した質問"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_unreadable_codex_folder_is_not_a_lost_log(self):
+        archive = os.path.join(self.env["CODEX_HOME"], "archived_sessions")
+        os.chmod(archive, 0)
+        try:
+            code, out, err = self.run_cli(CODEX_CHAIN, "--stdout")
+        finally:
+            os.chmod(archive, 0o700)
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("cannot read " + archive, err)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_unreadable_log_folder_is_an_error_not_a_miss(self):
+        path = self.conversation("aaaa0000-0000-4000-8000-000000000005", ["locked"])
+        folder = os.path.dirname(path)
+        os.chmod(folder, 0)
+        try:
+            results = [self.run_cli(ref) for ref in ("aaaa0000-0000-4000-8000-000000000005", path)]
+        finally:
+            os.chmod(folder, 0o700)
+        for code, out, err in results:
+            self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+            self.assertIn("cannot read " + folder, err)
+
+    def test_rereading_leaves_the_written_file_alone(self):
+        cid = "aaaa0000-0000-4000-8000-000000000006"
+        self.conversation(cid, ["unchanged"])
+        _, out, _ = self.run_cli(cid, "--inline-limit", "10")
+        path = self.written_path(out)
+        os.utime(path, ns=(1, 1))
+        before = os.stat(path)
+        _, again, _ = self.run_cli(cid, "--inline-limit", "10")
+        after = os.stat(self.written_path(again))
+        self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+
+    @unittest.skipIf(os.name == "nt", "an open file cannot be replaced")
+    def test_out_replaces_a_file_in_one_step(self):
+        cid = "aaaa0000-0000-4000-8000-000000000007"
+        self.conversation(cid, ["first"])
+        folder = os.path.join(self.root, "out-folder")
+        target = os.path.join(folder, "copy.md")
+        self.run_cli(cid, "--out", target)
+        with open(target, encoding="utf-8") as reader:  # opened before, read after
+            self.conversation(cid, ["second"])
+            code, _, err = self.run_cli(cid, "--out", target)
+            self.assertEqual(code, 0, err)
+            self.assertIn("answer to first", reader.read())
+        with open(target, encoding="utf-8") as handle:
+            self.assertIn("answer to second", handle.read())
+        self.assertEqual(os.listdir(folder), ["copy.md"])
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+        link = os.path.join(folder, "link.md")
+        os.symlink("copy.md", link)
+        self.conversation(cid, ["third"])
+        self.run_cli(cid, "--out", link)
+        self.assertTrue(os.path.islink(link))
+        with open(target, encoding="utf-8") as handle:
+            self.assertIn("answer to third", handle.read())
+        code, _, err = self.run_cli(cid, "--out", os.devnull)
+        self.assertEqual(code, 0, err)
+
+    def test_dotless_i_is_not_i(self):
+        dotless, dotted = "aaaa0000-0000-4000-8000-000000000008", "aaaa0000-0000-4000-8000-000000000009"
+        notes = os.path.join(self.env["SESSION_READER_ANTIGRAVITY_DIR"], "annotations")
+        for cid, title in ((dotless, "Isı notu ΟΔΟΣ"), (dotted, "Isi notu ΟΔΟΣ1")):
+            self.conversation(cid, ["x"])
+            with open(os.path.join(notes, cid + ".pbtxt"), "w", encoding="utf-8") as handle:
+                handle.write('title:"%s"' % title)
+        for query, expected in (("Isı notu", {dotless}), ("ISI NOTU", {dotted}), ("οδος", {dotless, dotted})):
+            _, out, _ = self.run_cli("resolve", query, "--json")
+            self.assertEqual({s["id"] for s in json.loads(out)["sessions"]}, expected, query)
+
+    def test_version(self):
+        for flag in ("--version", "-V"):
+            self.assertEqual(self.run_cli(flag), (0, "session-reader %s\n" % sr.VERSION, ""))
+
+
+class ScriptOnlyTests(unittest.TestCase):
+    """Paths only the Python script has; the binary's are covered by its unit tests."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="session-reader-test-")
+        self.addCleanup(shutil.rmtree, self.folder)
+
+    @unittest.skipUnless(can_zst(), "needs zstd support to build the fixture")
+    def test_zstandard_module_reads_every_frame_and_reports_damage(self):
+        # Stands in for the third-party module: same objects, same attributes.
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest("needs compression.zstd")
+        module = types.ModuleType("zstandard")
+        module.ZstdError = zstd.ZstdError
+        module.ZstdDecompressor = type("ZstdDecompressor", (), {"decompressobj": lambda self: zstd.ZstdDecompressor()})
+        frames = [zstd.compress(json.dumps({"n": n}).encode() + b"\n") for n in range(3)]
+        whole = b"".join(frames)
+        path = os.path.join(self.folder, "x.jsonl.zst")
+        cases = [(whole, 3), (whole[:-5], None), (frames[0] + frames[1][:4], None), (b"", None), (whole + b"garbage!", None)]
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": module}):
+            for data, count in cases:
+                with open(path, "wb") as handle:
+                    handle.write(data)
+                if count:
+                    self.assertEqual([record["n"] for record in sr.iter_json_lines(path)], list(range(count)))
+                else:
+                    with self.assertRaisesRegex(sr.ReaderError, "cannot decompress"):
+                        list(sr.iter_json_lines(path))
+
+    def test_read_error_names_the_file(self):
+        class Failing(io.StringIO):
+            def __next__(self):
+                raise OSError(5, "Input/output error")
+
+        with mock.patch.object(sr, "open_text", lambda path: Failing()):
+            with self.assertRaises(OSError) as caught:
+                list(sr.iter_json_lines("some.jsonl"))
+        self.assertEqual(caught.exception.filename, "some.jsonl")
+
+    def test_a_failed_write_removes_only_empty_folders_of_its_own(self):
+        existing = os.path.join(self.folder, "existing")
+        os.mkdir(existing)
+        for other in (None, "new", os.path.join("new", "a")):  # where another process puts a file meanwhile
+            def fail(draft, path):
+                if other:
+                    with open(os.path.join(existing, other, "theirs.md"), "w") as handle:
+                        handle.write("theirs")
+                raise OSError(28, "No space left on device")
+
+            with self.subTest(other=other), mock.patch.object(sr.os, "replace", fail):
+                with self.assertRaises(OSError):
+                    sr.write_private(os.path.join(existing, "new", "a", "o.md"), "text", shared_folder=False)
+                left = {os.path.relpath(os.path.join(at, name), existing)
+                        for at, folders, files in os.walk(existing) for name in folders + files}
+                shutil.rmtree(existing)
+                os.mkdir(existing)
+                self.assertEqual(left, {os.path.join(other, "theirs.md"), other, "new"} if other else set())
+
+    def test_a_folder_another_process_makes_first_is_used_and_kept(self):
+        make = os.mkdir
+
+        def beaten(folder, mode=0o777):
+            if os.path.basename(folder) == "theirs":
+                make(folder)
+            make(folder, mode)
+
+        place = os.path.join(self.folder, "race")
+        make(place)
+        path = os.path.join(place, "theirs", "ours", "o.md")
+        with mock.patch.object(sr.os, "mkdir", beaten):
+            with mock.patch.object(sr.os, "replace", side_effect=OSError(28, "No space left on device")):
+                with self.assertRaises(OSError):
+                    sr.write_private(path, "text", shared_folder=False)
+            self.assertEqual([names for _, names, _ in os.walk(place)], [["theirs"], []])
+            os.rmdir(os.path.join(place, "theirs"))
+            sr.write_private(path, "text", shared_folder=False)
+        self.assertTrue(os.path.isfile(path))
+
+    def test_writing_over_a_hard_link_leaves_the_other_name_alone(self):
+        original, alias = os.path.join(self.folder, "original"), os.path.join(self.folder, "alias")
+        with open(original, "w") as handle:
+            handle.write("transcript")
+        os.link(original, alias)
+        sr.write_private(alias, "copy", shared_folder=False)
+        with open(original) as handle:
+            self.assertEqual(handle.read(), "transcript")
+        with open(alias) as handle:
+            self.assertEqual(handle.read(), "copy")
+
+
+class ArgumentTests(StoreFixture):
+    def test_arguments_that_are_not_utf8_are_refused(self):
+        bad = "\udcff"  # how the byte 0xFF is passed on to a process
+        here = os.path.join(self.env["TMPDIR"], "arguments")
+        os.mkdir(here)
+        run = run_binary if BIN else run_script
+        for argv in (
+            [bad], ["show", bad], ["a" + bad + "b"], [bad, "--help"], ["--help", bad],
+            [CLAUDE_ID, "--out", bad + ".md"], [CLAUDE_ID, "--out", "new/%s/o.md" % bad], [CLAUDE_ID, "--out=" + bad],
+            [CLAUDE_ID, "--turns", bad], [CLAUDE_ID, "--tail", bad], [CLAUDE_ID, "--detail", bad],
+            ["list", "--query", bad], ["list", "--cwd", bad], ["list", "--since", bad],
+            ["resolve", bad], ["resolve", "--json", bad], ["resolve", CLAUDE_ID, bad],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(run(argv, here), (sr.EXIT_ERROR, "", "arguments must be valid UTF-8\n"))
+                self.assertEqual(os.listdir(here), [])
+        self.assertEqual(run(["--no-such-option"], here)[0], 2)
+        # Anything that is UTF-8 is not affected.
+        for text in ("日本語", "🦀", "\ufffd", "e\u0301"):
+            with self.subTest(text=text):
+                self.assertEqual(run(["resolve", text], here)[0], sr.EXIT_NOT_FOUND)
+
+
+class OutputTests(StoreFixture):
+    """What becomes of the result when stdout does not take it."""
+
+    COMMANDS = (
+        [CLAUDE_ID], [CLAUDE_ID, "--stdout"], [CLAUDE_ID, "--out", "o.md"], ["list"], ["list", "--json"],
+        ["resolve", CLAUDE_ID], ["resolve", "nothing is called this"], ["--version"], ["--help"],
+    )
+
+    def run_with(self, argv, **options):
+        command = [BIN] if BIN else [sys.executable, SCRIPT]
+        with tempfile.TemporaryDirectory() as here:
+            options.setdefault("stderr", subprocess.PIPE)
+            done = subprocess.run(command + argv, cwd=here, **options)
+            return done.returncode, done.stderr, os.listdir(here)
+
+    @unittest.skipIf(os.name == "nt", "needs resource limits")
+    def test_output_that_cannot_be_written_is_an_error(self):
+        import resource
+
+        size = 1 << 20  # more than --out writes, so that only stdout meets the limit
+        for argv in self.COMMANDS:
+            for room in (0, 10):  # bytes that can still be written
+                for both in (False, True):
+                    with self.subTest(argv=argv, room=room, both=both), tempfile.TemporaryFile() as full:
+                        full.seek(size - room)
+                        code, err, files = self.run_with(
+                            argv, stdout=full, stderr=full if both else subprocess.PIPE,  # > file 2>&1
+                            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (size, size)))
+                        self.assertEqual(code, sr.EXIT_ERROR)
+                        self.assertEqual(err, None if both else b"cannot write to stdout\n")
+                        self.assertEqual(files, ["o.md"] if "--out" in argv else [])
+
+    @unittest.skipIf(os.name == "nt", "needs resource limits")
+    def test_an_error_that_cannot_be_written_keeps_its_exit_code(self):
+        import resource
+
+        for argv, expected in (
+            (["list", "--no-such-option"], 2), (["show"], 2),
+            ([CLAUDE_ID, "--turns", "x"], sr.EXIT_ERROR), (["nothing is called this"], sr.EXIT_NOT_FOUND),
+        ):
+            for room in (0, 10):
+                with self.subTest(argv=argv, room=room), tempfile.TemporaryFile() as full:
+                    full.seek(1000 - room)
+                    code, _, _ = self.run_with(
+                        argv, stdout=subprocess.PIPE, stderr=full,
+                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000)))
+                    self.assertEqual(code, expected)
+
+    def test_a_closed_pipe_is_not_an_error(self):
+        for argv in self.COMMANDS:
+            with self.subTest(argv=argv):
+                reader, writer = os.pipe()
+                os.close(reader)
+                try:
+                    code, err, _ = self.run_with(argv, stdout=writer)
+                finally:
+                    os.close(writer)
+                self.assertEqual((code, err), (sr.EXIT_NOT_FOUND if "nothing is called this" in argv else 0, b""))
+
+    @unittest.skipIf(os.name == "nt", "POSIX descriptors")
+    def test_a_closed_stdout_is_not_an_error(self):
+        for argv in self.COMMANDS:
+            with self.subTest(argv=argv):
+                code, err, _ = self.run_with(argv, preexec_fn=lambda: os.close(1))
+                self.assertEqual((code, err), (sr.EXIT_NOT_FOUND if "nothing is called this" in argv else 0, b""))
+
+    def test_output_is_utf8_with_plain_line_ends_everywhere(self):
+        command = [BIN] if BIN else [sys.executable, SCRIPT]
+        for encoding in ("cp932", "cp1252"):  # what Windows would use
+            with self.subTest(encoding=encoding):
+                env = dict(os.environ, PYTHONIOENCODING=encoding)
+                # Nor does the default come from the locale.
+                locale = dict(env, LC_ALL="en_US.ISO8859-1", PYTHONUTF8="0")
+                done = subprocess.run(command + [CLAUDE_MIX_ID], capture_output=True, env=locale)
+                self.assertEqual((done.returncode, done.stderr), (0, b""))
+                self.assertEqual(done.stdout.decode("utf-8"), run_python([CLAUDE_MIX_ID])[1])
+                done = subprocess.run(command + [CLAUDE_ID, "--turns", "日本語🦀"], capture_output=True, env=env)
+                self.assertEqual((done.returncode, done.stdout), (sr.EXIT_ERROR, b""))
+                self.assertEqual(
+                    done.stderr.decode("utf-8"), '--turns expects N, A-B, A- or -B (got "日本語🦀")\n')
+
+
+@unittest.skipIf(BIN, "an option of Python")
+class UnbufferedOutputTests(OutputTests):
+    """The same under `python -u`."""
+
+    def setUp(self):
+        unbuffered = mock.patch.dict(os.environ, PYTHONUNBUFFERED="1")
+        unbuffered.start()
+        self.addCleanup(unbuffered.stop)
+
+
 class ListTests(StoreFixture):
     def test_list_filters_and_orders_across_tools(self):
         code, out, _ = self.run_cli("list", "--json")
@@ -499,13 +1817,18 @@ class ParityTests(StoreFixture):
     """The binary and the script must print the same bytes and exit the same way."""
 
     def same(self, *argv):
-        expected, actual = run_python(argv), run_binary(argv)
+        expected, actual = run_script(argv), run_binary(argv)
         self.assertEqual(expected, actual, " ".join(argv))
         return expected
 
     def test_transcripts_at_every_detail_level(self):
         refs = [CLAUDE_ID, CLAUDE_MIX_ID, CODEX_TWIN_A, CODEX_MIX_ID, "codex://threads/" + CODEX_SUB_ID,
-                AGY_ID, AGY_MIX_ID, AGY_NO_DB_ID, CLAUDE_LOCAL, "Tokenizer refactor", "55555555"]
+                AGY_ID, AGY_MIX_ID, AGY_NO_DB_ID, CLAUDE_LOCAL, "Tokenizer refactor", "55555555",
+                CLAUDE_THINK_ID, CODEX_UNINDEXED_ID, "STRASSE plan", CODEX_REPLACED_THREAD, CODEX_PAIR_UNINDEXED,
+                CODEX_PARENT, CODEX_CHAIN, CODEX_REBRANCH, CODEX_BASE_GONE, CODEX_BASE_SHORT, CODEX_BASE_LOOP,
+                CODEX_MOVED, CODEX_TWO_LOGS, self.chain_path,
+                os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID, "subagents", "agent-def.jsonl"),
+                os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID, "subagents", "agent-abc.jsonl")]
         if can_zst():
             refs.append("codex://threads/" + CODEX_ID)
         for ref in refs:
@@ -513,6 +1836,11 @@ class ParityTests(StoreFixture):
                 code, out, _ = self.same(ref, "--detail", detail, "--stdout")
                 self.assertEqual(code, 0, ref)
                 self.assertTrue(out.startswith("# "), ref)
+
+    def test_values_of_the_wrong_type(self):
+        for tool in KNOWN_RECORDS:
+            for detail in ("dialogue", "tools", "full"):
+                self.same(write_wrong_types(self.root, tool), "--tool", tool, "--detail", detail, "--stdout")
 
     def test_slices(self):
         for extra in (["--turns", "2"], ["--turns", "2-3"], ["--turns", "-2"], ["--turns", "7-"], ["--turns", "99"],
@@ -523,7 +1851,7 @@ class ParityTests(StoreFixture):
     def test_file_output_and_index(self):
         for ref in (AGY_ID, CLAUDE_MIX_ID):
             written = []
-            for run in (run_python, run_binary):
+            for run in (run_script, run_binary):
                 target = os.path.join(self.root, "parity", run.__name__ + ".md")
                 code, out, err = run([ref, "--detail", "tools", "--inline-limit", "300", "--out", target])
                 with open(target, encoding="utf-8") as handle:
@@ -540,11 +1868,19 @@ class ParityTests(StoreFixture):
             ["list"], ["list", "--json"], ["list", "--limit", "2"], ["list", "--all", "--json"],
             ["list", "--tool", "codex"], ["list", "--query", "ｐａｒｓｅｒ"], ["list", "--cwd", "ALPHA", "--json"],
             ["list", "--since", "2026-06-01"], ["list", "--since", "nope"], ["list", "--query", "zzz"],
+            ["list", "--cwd", "moved"], ["resolve", CODEX_UNINDEXED_ID, "--json"], ["--version"], ["-V"],
+            ["resolve", "0bbb0000"], ["resolve", "0bbb0000", "--json"], ["resolve", CODEX_REPLACED_LOG], ["0bbb0000"],
+            ["resolve", CODEX_CHAIN, "--json"], ["resolve", CODEX_LOST], ["resolve", CODEX_TWO_LOGS, "--json"],
+            ["resolve", self.chain_path, "--json"], ["resolve", "0f100000"], [CODEX_LOST], ["resolve", CODEX_CHAIN_LOG],
+            [AGY_ID, "--inline-limit", "10"], [CODEX_TWIN_B, "--inline-limit", "10", "--detail", "tools", "--tail", "1"],
         ):
             self.same(*argv)
 
     def test_errors(self):
-        for argv in (["Fix parser"], ["no such session"], [""], ["codex://threads/none"], [os.path.join(self.root, "missing.jsonl")]):
+        own = os.path.join(self.env["SESSION_READER_ANTIGRAVITY_DIR"], "brain", AGY_ID, ".system_generated", "logs", "transcript.jsonl")
+        shutil.copyfile(own.replace("transcript.jsonl", "transcript_full.jsonl"), own)
+        for argv in (["Fix parser"], ["no such session"], [""], ["codex://threads/none"], [os.path.join(self.root, "missing.jsonl")],
+                     [AGY_ID, "--out", self.root], [own, "--out", own]):
             code, _, _ = self.same(*argv)
             self.assertNotEqual(code, 0, argv)
 

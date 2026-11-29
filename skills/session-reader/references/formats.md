@@ -45,7 +45,9 @@ current one is near the end: `custom-title` (`customTitle`), `ai-title`
 **Desktop app sessions**: `<app data>/claude-code-sessions/*/*/local_<uuid>.json`,
 where app data is `~/Library/Application Support/Claude` on macOS. Each file
 maps the app's `sessionId` (`local_…`) to `cliSessionId` (the transcript's ID)
-and holds the `title` shown in the app.
+and holds the `title` shown in the app, plus `cwd` (where the session is now)
+and `originCwd`. The transcript's own `cwd` is where the session started, so a
+session moved to another folder is matched by any of the three.
 
 **Subagents**: `<session-id>/subagents/agent-<id>.jsonl`, same record format.
 
@@ -68,7 +70,28 @@ script takes the highest N). Table `threads`: `id`, `rollout_path`, `name`
 
 `rollout_path` goes stale: old rollouts are compressed to `.jsonl.zst` in place
 while the index keeps the `.jsonl` path. Probe `<path>`, `<path>.zst`, then
-search both directories for the thread ID.
+search both directories for the same log ID (below). A thread can also be on
+disk before the index has a row for it, so ID lookups combine the index with a
+search of the files.
+
+**A thread can have several logs.** Editing or branching a conversation starts
+a new log, `rollout-<timestamp>-<thread-id>_<log-id>.jsonl`, and the index then
+points at that one; the thread's first log has the thread ID as its log ID. An
+older log is never a substitute for the one the index names. Without an index
+row, the newest by name is current.
+
+**A log can continue another.** Its first `session_meta` then has
+`payload.history_base`: `thread_id` (the *log* ID it continues, of the same
+thread or, for a forked conversation, of another) and `end_ordinal_exclusive`.
+The conversation is that log's records with an `ordinal` below the end,
+followed by this log's own; the base may have a base in turn, and the lowest
+end applies to everything before it. Without a `history_base` a replacement log
+is complete in itself. Of 4,195 rollouts on one machine, 33 had a base.
+
+Every one of them starts where it should: its first record's `ordinal` is the
+base's `end_ordinal_exclusive`, or 0 without a base. A log that does not, or a
+`history_base` of another shape, is reported as incomplete history, because
+that is how a change of this format would show.
 
 **Records** are `{timestamp, type, payload}`. The script reads `type:
 "response_item"`, by `payload.type`:
@@ -79,13 +102,23 @@ search both directories for the thread ID.
 | `function_call` | `name`, `arguments` (JSON string), `call_id` | tool call |
 | `custom_tool_call` | `name`, `input` (string), `call_id` | tool call |
 | `local_shell_call`, `web_search_call` | `action` | tool call |
-| `…_output` | `call_id`, `output` | tool output; sometimes a JSON string with an `output` key |
+| `…_output` | `call_id`, `output` | tool output; sometimes a JSON string `{"output": …, "metadata": {"exit_code": …}}` |
 | `reasoning` | `summary[].text` | summary only; `encrypted_content` is unreadable |
 
-The client injects context as `role: "user"` messages. They start with a
-lowercase tag (`<environment_context>`, `<user_instructions>`, `<skill>`,
-`<turn_aborted>`, `<subagent_notification …>`) or with `# AGENTS.md
-instructions`; they are hidden from the dialogue view.
+The client injects context as `role: "user"` messages. Only the tags seen in
+real rollouts are treated as injected, because a user may well start a message
+with a tag of their own. The tag name must match to its end, so
+`<heartbeat-monitor>` is not `<heartbeat>`.
+
+- Hidden below full detail: `<environment_context>`, `<user_instructions>`,
+  `<skill>`, `<recommended_plugins>`, `<codex_internal_context>`,
+  `<external_codex_apps_open_page>`, `<in-app-browser-context>`, and messages
+  starting with `# AGENTS.md instructions`.
+- Shown as notes from tools detail: `<turn_aborted>`,
+  `<subagent_notification>`, `<heartbeat>`.
+
+A new kind of injected message will show up as a user message until it is
+added to the lists in both implementations.
 
 Top-level `compacted` marks a context compaction. `event_msg` records repeat
 the same turn as UI events (`item_completed` with `UserMessage`,
@@ -152,6 +185,10 @@ sqlite3 "file:$HOME/.gemini/antigravity/conversation_summaries.db?immutable=1" "
 ```
 
 **Read**
+
+For a Codex rollout, check the first line for `history_base` before anything
+else: if it is there, the start of the conversation is in another file (see
+[Codex](#codex)).
 
 Decompress Codex rollouts first when the file on disk ends in `.zst`:
 `zstd -dc <path>.zst > /tmp/rollout.jsonl`.

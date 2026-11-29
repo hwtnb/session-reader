@@ -5,9 +5,9 @@
 //! handling, `json.dumps` formatting, glob rules) rather than Rust defaults.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 use chrono::{Local, NaiveDate, TimeZone, Utc};
@@ -44,8 +44,13 @@ impl ReaderError {
 
 pub type Result<T> = std::result::Result<T, ReaderError>;
 
+/// `eprintln!`, which would panic when stderr cannot be written either.
+pub fn complain(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 pub fn warn(message: &str) {
-    eprintln!("session-reader: {message}");
+    complain(&format!("session-reader: {message}"));
 }
 
 pub fn home() -> PathBuf {
@@ -70,6 +75,19 @@ pub fn expand_user(text: &str) -> PathBuf {
     }
 }
 
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+/// Windows resolves a path to its `\\?\` form, which spells it differently
+/// from Python and takes a device such as `NUL` for an ordinary file name.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.get(1..2) == Some(":") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 pub fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -85,7 +103,7 @@ pub fn mtime(path: &Path) -> f64 {
 // ---- Python-compatible text handling
 
 /// Python's `str.isspace`, which also counts the four ASCII separators.
-fn is_py_space(c: char) -> bool {
+pub fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
@@ -125,9 +143,20 @@ pub fn take_chars(text: &str, count: usize) -> &str {
     }
 }
 
-/// Key for name comparison: NFKC, lower case, single spaces.
+/// Key for name comparison: NFKC, full case folding, single spaces.
 pub fn norm(text: &str) -> String {
-    one_line(&text.nfkc().collect::<String>().to_lowercase(), 0)
+    // Lower, upper, lower folds case fully (ß, ẞ and SS all meet), as the
+    // Python script does. It would also merge the dotless ı with i, and
+    // lowercasing makes the sigma that ends a word a different one.
+    let folded = text
+        .nfkc()
+        .collect::<String>()
+        .split('ı')
+        .map(|part| part.to_lowercase().to_uppercase().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("ı")
+        .replace('ς', "σ");
+    one_line(&folded, 0)
 }
 
 pub fn dedupe<I: IntoIterator<Item = String>>(values: I) -> Vec<String> {
@@ -334,51 +363,75 @@ pub fn parse_record(line: &str) -> Option<Map<String, Value>> {
 
 /// Decompress every frame of a .zst file. `StreamingDecoder` stops after one.
 fn read_zst(path: &Path) -> Result<Vec<u8>> {
-    let failed = |reason: String| {
-        ReaderError::new(format!("cannot decompress {}: {reason}", path.display()))
+    let failed = || {
+        ReaderError::new(format!(
+            "cannot decompress {}; the file may be damaged",
+            path.display()
+        ))
     };
-    let data = fs::read(path).map_err(|error| failed(error.to_string()))?;
+    let data = fs::read(path).map_err(|_| unreadable(path))?;
     let mut rest = &data[..];
     let mut out = Vec::new();
+    if rest.is_empty() {
+        return Err(failed());
+    }
     while !rest.is_empty() {
-        let mut decoder =
-            StreamingDecoder::new(&mut rest).map_err(|error| failed(error.to_string()))?;
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|error| failed(error.to_string()))?;
+        let mut decoder = StreamingDecoder::new(&mut rest).map_err(|_| failed())?;
+        decoder.read_to_end(&mut out).map_err(|_| failed())?;
     }
     Ok(out)
 }
 
+/// The one message for a store file that exists but cannot be read.
+pub fn unreadable(path: &Path) -> ReaderError {
+    ReaderError::new(format!(
+        "cannot read {}; check that this process may read it",
+        path.display()
+    ))
+}
+
+/// FNV-1a, 32 bits, as eight hex digits. Shared with the Python script so
+/// both name output files alike.
+pub fn fnv1a(text: &str) -> String {
+    let mut value: u32 = 0x811C_9DC5;
+    for byte in text.bytes() {
+        value = (value ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("{value:08x}")
+}
+
 pub struct JsonLines {
     reader: Box<dyn BufRead>,
+    path: PathBuf,
     buffer: Vec<u8>,
 }
 
 /// Iterate the JSON objects of a JSONL transcript, skipping anything else.
+/// A read that fails part-way is an error, not the end of the transcript.
 pub fn json_lines(path: &Path) -> Result<JsonLines> {
     let reader: Box<dyn BufRead> = if path.extension().is_some_and(|ext| ext == "zst") {
         Box::new(Cursor::new(read_zst(path)?))
     } else {
-        let file = File::open(path).map_err(|error| {
-            ReaderError::new(format!("cannot open {}: {error}", path.display()))
-        })?;
+        let file = File::open(path).map_err(|_| unreadable(path))?;
         Box::new(BufReader::with_capacity(1 << 20, file))
     };
     Ok(JsonLines {
         reader,
+        path: path.to_path_buf(),
         buffer: Vec::new(),
     })
 }
 
 impl Iterator for JsonLines {
-    type Item = Map<String, Value>;
+    type Item = Result<Map<String, Value>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             self.buffer.clear();
-            if self.reader.read_until(b'\n', &mut self.buffer).ok()? == 0 {
-                return None;
+            match self.reader.read_until(b'\n', &mut self.buffer) {
+                Ok(0) => return None,
+                Ok(_) => {}
+                Err(_) => return Some(Err(unreadable(&self.path))),
             }
             let text = String::from_utf8_lossy(&self.buffer);
             let line = py_trim(&text);
@@ -386,7 +439,7 @@ impl Iterator for JsonLines {
                 continue;
             }
             if let Some(map) = parse_record(line) {
-                return Some(map);
+                return Some(Ok(map));
             }
         }
     }
@@ -418,7 +471,70 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Paths under `base` whose components match `segments` in turn.
+/// Folders a search could not enter; they turn "not found" into an error.
+static UNREADABLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note_unreadable(folder: &Path) {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(display(folder));
+}
+
+/// `Path::is_file`, except that a folder that may not be entered is remembered.
+pub fn is_file(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                note_unreadable(path.parent().unwrap_or(path));
+            }
+            false
+        }
+    }
+}
+
+/// What two paths of one file have in common, hard links included.
+#[cfg(unix)]
+pub type Identity = (u64, u64);
+#[cfg(not(unix))]
+pub type Identity = PathBuf;
+
+#[cfg(unix)]
+pub fn identity(path: &Path) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+pub fn identity(path: &Path) -> Option<Identity> {
+    fs::canonicalize(path).ok()
+}
+
+/// How many unreadable folders have been met so far.
+pub fn unreadable_count() -> usize {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+/// Nothing matched, but part of the store could not be searched: say so,
+/// because the fix is access, not a different reference. `since` is the
+/// count from before the search in question.
+pub fn unreadable_folder(since: usize) -> Option<ReaderError> {
+    let folders = UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    folders[since..]
+        .iter()
+        .min()
+        .map(|folder| unreadable(Path::new(folder)))
+}
+
+/// Paths under `base` whose components match `segments` in turn. A folder
+/// that may not be listed is remembered, not ignored.
 pub fn glob(base: &Path, segments: &[&str]) -> Vec<PathBuf> {
     let Some((segment, rest)) = segments.split_first() else {
         return vec![base.to_path_buf()];
@@ -426,13 +542,19 @@ pub fn glob(base: &Path, segments: &[&str]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     if !segment.contains('*') {
         let next = base.join(segment);
-        if next.exists() {
+        if next.symlink_metadata().is_ok() {
             found.extend(glob(&next, rest));
         }
         return found;
     }
-    let Ok(entries) = fs::read_dir(base) else {
-        return found;
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                note_unreadable(base);
+            }
+            return found;
+        }
     };
     for entry in entries.flatten() {
         if wildcard(segment, &entry.file_name().to_string_lossy()) {
@@ -530,6 +652,56 @@ mod tests {
         assert_eq!(value["b"], "😀");
         assert_eq!(value["c"], "\\ud83d");
         assert_eq!(value["d"], "\u{fffd}y");
+    }
+
+    #[test]
+    fn fnv1a_matches_reference_vectors() {
+        assert_eq!(fnv1a(""), "811c9dc5");
+        assert_eq!(fnv1a("a"), "e40c292c");
+        assert_eq!(fnv1a("foobar"), "bf9cf968");
+    }
+
+    #[test]
+    fn a_failed_read_is_not_the_end_of_the_transcript() {
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("device error"))
+            }
+        }
+        let good = Cursor::new(b"{\"a\": 1}\n".to_vec());
+        let mut lines = JsonLines {
+            reader: Box::new(BufReader::new(good.chain(Failing))),
+            path: PathBuf::from("some.jsonl"),
+            buffer: Vec::new(),
+        };
+        assert!(lines.next().unwrap().is_ok());
+        let error = lines.next().unwrap().unwrap_err();
+        assert_eq!(error.message, unreadable(Path::new("some.jsonl")).message);
+    }
+
+    #[test]
+    fn norm_folds_case_and_width() {
+        assert_ne!(norm("Isı"), norm("Isi"));
+        assert!(norm("ΟΔΟΣ1").contains(&norm("οδος")));
+        assert_eq!(norm("Straße  PLAN"), norm("STRASSE plan"));
+        assert_eq!(norm("STRAẞE"), norm("strasse"));
+        assert_eq!(norm("ｐａｒｓｅｒ"), "parser");
+    }
+
+    #[test]
+    fn a_drive_loses_the_windows_verbatim_prefix() {
+        for (given, expected) in [
+            (r"\\?\C:\日本語\a b", r"C:\日本語\a b"),
+            (r"\\?\UNC\server\a", r"\\?\UNC\server\a"),
+            (r"C:\a", r"C:\a"),
+            ("/a/b", "/a/b"),
+        ] {
+            assert_eq!(
+                without_verbatim_prefix(PathBuf::from(given)),
+                PathBuf::from(expected)
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Events -> turns -> Markdown, plus the per-turn line index.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -85,10 +85,14 @@ fn render_turn(
                 if called.contains(event.call_id.as_str()) || level == 0 {
                     continue;
                 }
+                let status = event
+                    .exit_code
+                    .map(|code| format!(", exit code {code}"))
+                    .unwrap_or_default();
                 blocks.push((
                     false,
                     format!(
-                        "← tool result ({} chars)\n\n{}",
+                        "← tool result ({} chars{status})\n\n{}",
                         thousands(event.size),
                         fence(&excerpt(&event.text), "")
                     ),
@@ -130,8 +134,12 @@ fn render_turn(
                 };
                 if level == 0 {
                     if let Some(result) = result {
+                        let failed = match result.exit_code {
+                            Some(code) if code != 0 => format!("exit {code}, "),
+                            _ => String::new(),
+                        };
                         line.push_str(&format!(
-                            "  (output {} chars, not shown)",
+                            "  ({failed}output {} chars, not shown)",
                             thousands(result.size)
                         ));
                     }
@@ -154,6 +162,9 @@ fn render_turn(
                             thousands(result.size)
                         ));
                     }
+                }
+                if let Some(code) = result.and_then(|result| result.exit_code) {
+                    line.push_str(&format!("\n  [exit code {code}]"));
                 }
                 blocks.push((false, line));
             }
@@ -216,15 +227,22 @@ pub struct Section {
     pub stamp: String,
 }
 
+pub struct Document {
+    pub header: String,
+    pub sections: Vec<Section>,
+    /// Every file it was read from.
+    pub sources: Vec<PathBuf>,
+}
+
 /// Parse a session and render its header and the selected turns.
 pub fn build_document(
     session: &Session,
     detail: Detail,
     turns_spec: &str,
     tail: usize,
-) -> Result<(String, Vec<Section>)> {
-    let events = parse(session.tool, Path::new(&session.path), detail)?;
-    let turns = split_turns(events);
+) -> Result<Document> {
+    let conversation = parse(session.tool, Path::new(&session.path), detail)?;
+    let turns = split_turns(conversation.events);
     let mut results: HashMap<&str, &Ev> = HashMap::new();
     let mut called: HashSet<&str> = HashSet::new();
     for event in turns
@@ -276,12 +294,21 @@ pub fn build_document(
         header.push(format!("- updated: {}", epoch_time(session.updated)));
     }
     header.push(format!("- source: {}", session.path));
+    header.extend(conversation.history);
     let shown = if whole {
         format!("all {total}")
     } else {
         format!("{first}-{last} of {total}")
     };
-    header.push(format!("- turns: {shown} · detail: {}", detail.as_str()));
+    let gap = if conversation.complete {
+        ""
+    } else {
+        " (earlier history missing)"
+    };
+    header.push(format!(
+        "- turns: {shown}{gap} · detail: {}",
+        detail.as_str()
+    ));
 
     let mut sections = Vec::new();
     let start = if whole { 0 } else { first };
@@ -302,7 +329,11 @@ pub fn build_document(
             stamp: first_stamp(turn),
         });
     }
-    Ok((header.join("\n"), sections))
+    Ok(Document {
+        header: header.join("\n"),
+        sections,
+        sources: conversation.sources,
+    })
 }
 
 /// Join the document and record each turn's line span for the index.

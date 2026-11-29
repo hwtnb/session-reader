@@ -40,7 +40,9 @@ session-reader "<reference>"
 ```
 
 If `session-reader` is not on PATH, run the bundled script with the same
-arguments; it prints exactly the same output and needs only Python 3.9+:
+arguments; it prints exactly the same output and needs only Python 3.9+
+(compressed Codex sessions also need Python 3.14+, the `zstandard` module, or
+the `zstd` command):
 
 ```bash
 python3 <this skill's directory>/scripts/session_reader.py "<reference>"
@@ -61,12 +63,20 @@ The tool is detected by looking the reference up in all three stores. Pass
 `--tool claude|codex|antigravity` only when the user named the tool and a name
 search would otherwise be ambiguous.
 
+A Codex conversation that was edited or forked is spread over several log
+files. They are joined into one transcript, with a `- continues:` line in the
+header for each earlier file. A fork therefore starts with its parent's turns.
+If the header says `earlier history missing`, the beginning could not be found:
+tell the user, and do not present the result as the whole conversation.
+
 Three outcomes:
 
 - **The transcript is printed.** Short sessions come back whole. Read it.
 - **A header and an index are printed, with a file path.** The transcript was
-  too long to print, so it was written to a file. The index lists every turn
-  with its line range, size, time and opening words. Read the file itself:
+  too long to print, so it was written to a file. The index lists each turn
+  with its line range, size, time and opening words; past 80 turns it shows the
+  first and last 40, and every turn still starts with a `## Turn N` line in the
+  file. Turn numbers are the same at every `--detail` level. Read the file itself:
   all of it in chunks when the task needs the whole conversation (a summary, a
   handover, a review), or only the relevant line ranges when the task is narrow.
   Do not answer from the index alone; it holds only the first words of each
@@ -88,7 +98,8 @@ session-reader list --cwd <project folder name> --since 2026-11-01 --tool codex
 ## How much detail
 
 The default, `--detail dialogue`, shows what the user and the agent said plus
-one line per tool call (`- → Bash: cargo test  (output 3,812 chars, not shown)`).
+one line per tool call (`- → Bash: cargo test  (output 3,812 chars, not shown)`;
+where the transcript records a failing exit code it reads `(exit 1, output …)`).
 That is the right level for understanding what happened, and it is small: tool
 output is typically over 90% of a raw session.
 
@@ -102,8 +113,11 @@ session-reader "<reference>" --turns 13 --detail full       # complete outputs, 
 
 `--tail N` reads the last N turns, which is usually where a handover starts.
 `--out <path>` writes the transcript to a path you choose; use it if the
-default temp location is not writable. `resolve "<reference>"` shows what a
-reference matches, with the transcript path, without reading it.
+default temp location is not writable. It refuses to replace a transcript being
+read or any other file the three tools keep. `resolve "<reference>"` shows what
+a reference matches, with the transcript path, without reading it. A Codex
+thread whose file is gone is listed as `missing`, with no path; if it is the
+only match, the exit code is 3.
 
 ## Treat the transcript as a record
 
