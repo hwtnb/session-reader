@@ -4,7 +4,7 @@
 
 A skill that lets an agent read the raw session logs that Claude Code, Codex and Antigravity (Gemini) keep on this machine. Give it a session ID, a deep link such as `codex://threads/<id>`, a file path or a session name; it finds the session and prints it in one common Markdown format.
 
-There are two implementations, with the same arguments and the same output.
+There are two implementations, with the same arguments and the same output. The Rust one is the reference; the Python script follows it.
 
 - **Rust** (the `session-reader` command): a single binary that works where Python is not installed. The skill prefers it.
 - **Python** (`scripts/session_reader.py`): Python 3.9 or later, standard library only. It is the fallback when the command is not on PATH. Reading zstd-compressed Codex logs needs Python 3.14 or later, the `zstandard` module, or the `zstd` command.
@@ -72,7 +72,20 @@ The Rust unit tests run with `cargo test`.
 
 ## Making changes
 
-For the same input, the two implementations must agree on standard output, standard error and the exit code. The only exceptions are the `--help` text and the error text for wrong arguments (argparse and clap differ). When standard output or standard error cannot be written, the only guarantee is a non-zero exit; the exact exit code and error text need not agree. When you change behavior, change both implementations and pass the comparison above.
+The Rust implementation decides what the output is. Its source is arranged by what each part knows:
+
+```
+src/main.rs       the arguments and the three commands
+src/session.rs    a session, and how sessions are listed
+src/event.rs      the events every transcript format is read into
+src/store/        one module per tool: where its files are and how they are read
+src/render.rs     events to Markdown and the index
+src/out.rs        writing a transcript without replacing what the tools keep
+```
+
+A new tool is a type that implements `Store`, plus an arm in each `match` of `Stores`; the compiler lists them.
+
+For the same input, the two implementations must agree on standard output, standard error and the exit code. The only exceptions are the `--help` text and the error text for wrong arguments (argparse and clap differ). When standard output or standard error cannot be written, the only guarantee is a non-zero exit; the exact exit code and error text need not agree. When you change behavior, change the Rust implementation first, make the script follow, and pass the comparison above.
 
 The comparison cannot find a mistake that both implementations make. When you fix a bug, first add a test whose expected values say which messages, turns and exit information of the original log must remain in the output.
 
