@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 
 use crate::store::{LogId, REMINDER_RE, Tool, codex_find_log, codex_log_ids};
 use crate::util::{
-    Result, char_len, is_py_space, json_lines, one_line, py_json, py_json_pretty, py_str, py_trim,
-    py_trim_start, str_field, take_chars, truthy, unreadable_count, unreadable_folder,
+    Result, as_text, char_len, is_py_space, json_lines, one_line, py_json, py_json_pretty, py_trim,
+    py_trim_start, str_field, take_chars, text_or, truthy, unreadable_count, unreadable_folder,
 };
 
 pub const RESULT_EXCERPT: usize = 600;
@@ -189,14 +189,14 @@ fn summarize_input(value: &Value) -> String {
                     items[2].clone()
                 }
                 Value::Array(items) => {
-                    Value::String(items.iter().map(py_str).collect::<Vec<_>>().join(" "))
+                    Value::String(items.iter().map(as_text).collect::<Vec<_>>().join(" "))
                 }
                 other => other.clone(),
             };
             if picked.is_object() {
                 return summarize_input(&picked);
             }
-            return one_line(&py_str(&picked), CALL_SUMMARY);
+            return one_line(&as_text(&picked), CALL_SUMMARY);
         }
     }
     one_line(&py_json(value), CALL_SUMMARY)
@@ -214,16 +214,13 @@ fn flatten_content(content: Option<&Value>) -> String {
         match block {
             Value::String(text) => parts.push(text.clone()),
             Value::Object(map) => {
-                let kind = map.get("type").map(py_str).unwrap_or_default();
+                let kind = text_or(map, "type", "");
                 if let Some(text) = map.get("text").and_then(Value::as_str) {
                     parts.push(text.to_string());
                 } else if kind.contains("image") {
                     parts.push("[image]".to_string());
                 } else if kind == "tool_reference" {
-                    parts.push(format!(
-                        "[tool: {}]",
-                        map.get("tool_name").map_or_else(|| "?".to_string(), py_str)
-                    ));
+                    parts.push(format!("[tool: {}]", text_or(map, "tool_name", "?")));
                 }
             }
             _ => {}
@@ -331,7 +328,7 @@ fn parse_claude(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
                         events.push(Ev::thinking(str_field(block, "thinking"), ts, detail));
                     }
                     "tool_use" | "server_tool_use" => {
-                        let name = block.get("name").map_or_else(|| "?".to_string(), py_str);
+                        let name = text_or(block, "name", "?");
                         events.push(Ev::call(
                             block.get("input"),
                             ts,
@@ -443,7 +440,7 @@ fn codex_output(output: Option<&Value>) -> (String, Option<i64>) {
             text.clone()
         }
         Some(Value::Null) | None => String::new(),
-        Some(other) => py_str(other),
+        Some(other) => as_text(other),
     };
     (text, None)
 }
@@ -528,18 +525,14 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
         if kind == "compacted" {
             events.push(Ev::new(Kind::Note, COMPACTED, ts));
         } else if kind == "event_msg" && ptype == "turn_aborted" {
-            let reason = payload
-                .get("reason")
-                .map_or_else(|| "interrupted".to_string(), py_str);
+            let reason = text_or(payload, "reason", "interrupted");
             events.push(Ev::new(Kind::Note, format!("turn aborted ({reason})"), ts));
         }
         if kind != "response_item" {
             continue;
         }
         if ptype == "message" {
-            let role = payload
-                .get("role")
-                .map_or_else(|| "None".to_string(), py_str);
+            let role = text_or(payload, "role", "?");
             let text = flatten_content(payload.get("content"));
             if py_trim(&text).is_empty() {
                 continue;
@@ -568,7 +561,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
             let mut text = flatten_content(payload.get("content"));
             if text.is_empty() {
                 text = first_truthy(payload, &["message", "text"])
-                    .map(py_str)
+                    .map(as_text)
                     .unwrap_or_default();
             }
             if !py_trim(&text).is_empty() {
@@ -590,7 +583,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
                 events.push(Ev::thinking(&text, ts, detail));
             }
         } else if CODEX_CALL_TYPES.contains(&ptype) {
-            let tool_name = || payload.get("name").map_or_else(|| "?".to_string(), py_str);
+            let tool_name = || text_or(payload, "name", "?");
             let whole = Value::Object(payload.clone());
             let (name, value) = match ptype {
                 "function_call" => (tool_name(), payload.get("arguments")),
@@ -742,9 +735,7 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
                 if !py_trim(&content).is_empty() {
                     events.push(Ev::new(Kind::Assistant, content, ts));
                 }
-                let step = record
-                    .get("step_index")
-                    .map_or_else(|| "None".to_string(), py_str);
+                let step = text_or(&record, "step_index", "?");
                 let calls = record
                     .get("tool_calls")
                     .and_then(Value::as_array)
@@ -752,7 +743,9 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
                     .unwrap_or(&[]);
                 for (position, call) in calls.iter().enumerate() {
                     let call_id = format!("step{step}-{position}");
-                    let name = call.get("name").map_or_else(|| "?".to_string(), py_str);
+                    let name = call
+                        .as_object()
+                        .map_or_else(|| "?".to_string(), |call| text_or(call, "name", "?"));
                     events.push(Ev::call(call.get("args"), ts, &name, &call_id, detail));
                     pending.push_back(call_id);
                 }
@@ -761,7 +754,7 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
                 // Tool results carry no call id; they follow their calls in order.
                 let call_id = pending.pop_front().unwrap_or_default();
                 if let Some(error) = record.get("error").filter(|error| truthy(Some(error))) {
-                    content.push_str(&format!("\n[error] {}", py_str(error)));
+                    content.push_str(&format!("\n[error] {}", as_text(error)));
                 }
                 events.push(Ev::result(&content, &call_id, ts, detail));
             }

@@ -109,7 +109,7 @@ pub struct Session {
     /// Every known name, most user-facing first.
     pub names: Vec<String>,
     pub cwd: String,
-    pub updated: f64,
+    pub updated: i64,
     pub note: String,
     /// Start of the first user message; matched like a name, shown only as a fallback title.
     pub preview: String,
@@ -125,7 +125,7 @@ impl Session {
             path,
             names: Vec::new(),
             cwd: String::new(),
-            updated: 0.0,
+            updated: 0,
             note: String::new(),
             preview: String::new(),
             other_cwds: Vec::new(),
@@ -178,7 +178,7 @@ impl Session {
 pub fn sort_newest_first(sessions: &mut [Session]) {
     sessions.sort_by(|a, b| {
         b.updated
-            .total_cmp(&a.updated)
+            .cmp(&a.updated)
             .then_with(|| a.tool.as_str().cmp(b.tool.as_str()))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -252,6 +252,15 @@ fn column_number(value: ValueRef<'_>) -> f64 {
         ValueRef::Real(number) => number,
         ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).parse().unwrap_or(0.0),
         ValueRef::Null | ValueRef::Blob(_) => 0.0,
+    }
+}
+
+/// Seconds, as a database has them, in nanoseconds.
+fn column_time(value: ValueRef<'_>) -> i64 {
+    match value {
+        ValueRef::Integer(seconds) => seconds.saturating_mul(util::SECOND),
+        // The cast stops at the ends of the range and takes NaN for 0.
+        other => (column_number(other) * 1e9) as i64,
     }
 }
 
@@ -689,7 +698,7 @@ fn codex_query(
         let text = |index: usize| row.get_ref(index).map(column_text);
         let (sid, rollout, name, title, first, cwd) =
             (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
-        let updated = column_number(row.get_ref(6)?);
+        let updated = column_time(row.get_ref(6)?);
         let archived = column_number(row.get_ref(7)?) != 0.0;
         let subagent = text(8)?.starts_with('{');
         if subagent && !include_subagents && id_prefix.is_empty() {

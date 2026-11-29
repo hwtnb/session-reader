@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import datetime
 import errno
 import io
 import json
@@ -325,14 +326,44 @@ def one_line(text, limit):
 def local_time(stamp):
     """ISO-8601 UTC timestamp -> local 'YYYY-MM-DD HH:MM'."""
     match = re.match(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)", stamp or "")
-    if not match:
-        return ""
-    epoch = calendar.timegm(tuple(int(part) for part in match.groups()) + (0, 0, 0))
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
+    try:
+        parts = datetime.datetime(*map(int, match.groups())).timetuple() if match else None
+    except ValueError:  # no such date or time
+        parts = None
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(calendar.timegm(parts))) if parts else ""
+
+
+def first_stamp(events):
+    """The local time of the first event that has a readable one."""
+    return next(filter(None, (local_time(event.ts) for event in events)), "")
+
+
+SECOND = 10**9  # times are kept in nanoseconds, as files have them
 
 
 def epoch_time(epoch):
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch)) if epoch else ""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch // SECOND)) if epoch else ""
+
+
+def as_time(seconds):
+    """Seconds, as a database has them, in nanoseconds; 0 when they are none."""
+    if isinstance(seconds, str):
+        try:
+            seconds = float(seconds)
+        except ValueError:
+            return 0
+    if not isinstance(seconds, (int, float)) or seconds != seconds:
+        return 0
+    limit = 2**63
+    if isinstance(seconds, float):
+        seconds = int(max(-float(limit), min(float(limit), seconds * 1e9)))
+    else:
+        seconds *= SECOND
+    return max(-limit, min(limit - 1, seconds))
+
+
+def modified(path):
+    return os.stat(path).st_mtime_ns
 
 
 def dedupe(values):
@@ -356,7 +387,7 @@ class Session:
     path: str = ""
     names: list = field(default_factory=list)  # every known name, most user-facing first
     cwd: str = ""
-    updated: float = 0.0
+    updated: int = 0  # nanoseconds
     note: str = ""
     preview: str = ""  # start of the first user message; matched like a name, shown only as a fallback title
     other_cwds: list = field(default_factory=list)  # earlier working directories, matched by --cwd
@@ -478,9 +509,9 @@ def claude_sessions(id_prefix="", desktop=None):
             # Still a session: reporting it lets the read fail with the real reason.
             titles, cwd, preview = {"custom-title": "", "ai-title": "", "agent-name": ""}, "", ""
         try:
-            updated = os.path.getmtime(path)
+            updated = modified(path)
         except OSError:
-            updated = 0.0
+            updated = 0
         local_id, record = by_cli.get(sid, ("", {}))
         names = dedupe([titles["custom-title"], record.get("title"), titles["ai-title"], titles["agent-name"]])
         # The transcript starts in the folder the session began in; the app records where it is now.
@@ -602,7 +633,7 @@ def _codex_from_files(id_prefix):
         if sid.startswith((id_prefix or "").lower()):
             newest[sid] = path
     return [
-        Session("codex", sid, path, dedupe([names.get(sid)]), "", os.path.getmtime(path))
+        Session("codex", sid, path, dedupe([names.get(sid)]), "", modified(path))
         for sid, path in newest.items()
     ]
 
@@ -648,7 +679,7 @@ def codex_sessions(id_prefix="", include_subagents=False):
         preview = one_line(first or title, 100)
         names = dedupe([name] + ([one_line(title, 100)] if one_line(title, 100) != preview else []))
         sessions.append(
-            Session("codex", sid, rollout or "", names, cwd or "", float(updated or 0), ", ".join(notes), preview)
+            Session("codex", sid, rollout or "", names, cwd or "", as_time(updated), ", ".join(notes), preview)
         )
     if id_prefix:
         # Threads the index has not caught up with still count, or a prefix
@@ -718,7 +749,7 @@ def antigravity_sessions(id_prefix=""):
             continue
         title = titles.get(cid) or _pbtxt_title(os.path.join(root, "annotations", cid + ".pbtxt"))
         sessions.append(
-            Session("antigravity", cid, path, dedupe([title]), workspaces.get(cid, ""), os.path.getmtime(path))
+            Session("antigravity", cid, path, dedupe([title]), workspaces.get(cid, ""), modified(path))
         )
     return sessions
 
@@ -830,7 +861,7 @@ def resolve(ref, tool="", include_subagents=False):
     if is_file(expanded):
         ids = UUID_RE.findall(os.path.basename(expanded))
         sid = ids[-1].lower() if ids else os.path.basename(expanded)
-        session = Session(tool or sniff_tool(expanded), sid, expanded, [], "", os.path.getmtime(expanded))
+        session = Session(tool or sniff_tool(expanded), sid, expanded, [], "", modified(expanded))
         if session.tool == "codex" and ids:
             session.id = codex_log_ids(expanded)[0]
         if session.tool == "claude" and expanded.endswith(".jsonl"):
@@ -959,15 +990,14 @@ def as_list(value):
     return value if isinstance(value, list) else []
 
 
-def py_str(value):
-    """Any JSON value as text."""
-    if isinstance(value, (list, dict)):
-        return json.dumps(value, ensure_ascii=False)
-    return str(value)
+def as_text(value):
+    """Any JSON value as text: a string as it is, anything else as JSON."""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
 def text_or(record, key, default):
-    return py_str(record[key]) if key in record else default
+    """The value as text, or the default when it is missing or null."""
+    return default if record.get(key) is None else as_text(record[key])
 
 
 SALIENT_KEYS = (
@@ -992,10 +1022,10 @@ def summarize_input(value):
                 continue
             if isinstance(picked, list):
                 # ["bash", "-lc", "<script>"] -> the script
-                picked = picked[-1] if len(picked) == 3 and picked[1] in ("-lc", "-c") else " ".join(map(py_str, picked))
+                picked = picked[-1] if len(picked) == 3 and picked[1] in ("-lc", "-c") else " ".join(map(as_text, picked))
             if isinstance(picked, dict):
                 return summarize_input(picked)
-            return one_line(py_str(picked), CALL_SUMMARY)
+            return one_line(as_text(picked), CALL_SUMMARY)
     return one_line(json.dumps(value, ensure_ascii=False), CALL_SUMMARY)
 
 
@@ -1148,7 +1178,7 @@ def _codex_output(output):
             metadata = parsed.get("metadata")
             code = metadata.get("exit_code") if isinstance(metadata, dict) else None
             return parsed["output"], code if isinstance(code, int) and not isinstance(code, bool) else None
-    return "" if output is None else py_str(output), None
+    return "" if output is None else as_text(output), None
 
 
 def _is_count(value):
@@ -1197,7 +1227,7 @@ def parse_codex_log(path, detail, before=None):
         if kind != "response_item":
             continue
         if ptype == "message":
-            role = text_or(payload, "role", "None")
+            role = text_or(payload, "role", "?")
             text = flatten_content(payload.get("content"))
             if not text.strip():
                 continue
@@ -1215,7 +1245,7 @@ def parse_codex_log(path, detail, before=None):
             elif detail == "full":
                 events.append(Ev("note", "[%s] %s" % (role, text), ts, level=2))
         elif ptype == "agent_message":
-            text = flatten_content(payload.get("content")) or py_str(payload.get("message") or payload.get("text") or "")
+            text = flatten_content(payload.get("content")) or as_text(payload.get("message") or payload.get("text") or "")
             if text.strip():
                 events.append(Ev("note", "agent message: " + (text if detail == "full" else one_line(text, 300)), ts, level=1))
         elif ptype == "reasoning":
@@ -1320,7 +1350,7 @@ def parse_antigravity(path, detail):
             if content.strip():
                 events.append(Ev("assistant", content, ts))
             for position, call in enumerate(map(as_dict, as_list(record.get("tool_calls")))):
-                call_id = "step%s-%d" % (text_or(record, "step_index", "None"), position)
+                call_id = "step%s-%d" % (text_or(record, "step_index", "?"), position)
                 pending.append(call_id)
                 events.append(
                     Ev("call", summarize_input(call.get("args")), ts, text_or(call, "name", "?"), call_id,
@@ -1330,7 +1360,7 @@ def parse_antigravity(path, detail):
             # Tool results carry no call id; they follow their calls in order.
             call_id = pending.pop(0) if pending else ""
             if record.get("error"):
-                content += "\n[error] " + py_str(record["error"])
+                content += "\n[error] " + as_text(record["error"])
             events.append(result_event(content, call_id, ts, detail))
         elif content.strip():
             events.append(Ev("note", content if detail == "full" else one_line(content, 300), ts, level=1))
@@ -1412,7 +1442,7 @@ def render_turn(number, events, detail, results, called):
             blocks.append(("text", event.text.strip("\n")))
     if not blocks:
         return ""
-    stamp = local_time(next((e.ts for e in events if e.ts), ""))
+    stamp = first_stamp(events)
     title = "## Turn %d" % number if number else "## Before the first user message"
     out = title + (" — " + stamp if stamp else "")
     previous = "text"
@@ -1422,16 +1452,22 @@ def render_turn(number, events, detail, results, called):
     return out
 
 
-def parse_turn_range(spec, total):
-    match = re.fullmatch(r"(\d*)(-?)(\d*)", spec or "")
+def parse_turn_range(spec):
+    """N, A-B, A- or -B as (first, last, whether it is a range); a side that
+    is left out is None."""
+    match = re.fullmatch(r"(\d*)(-?)(\d*)", spec)
     if not match or not (match.group(1) or match.group(3)):
         raise ReaderError('--turns expects N, A-B, A- or -B (got "%s")' % spec)
-    first = int(match.group(1)) if match.group(1) else 1
-    last = int(match.group(3)) if match.group(3) else (total if match.group(2) else first)
-    return max(first, 1), min(last, total)
+    first, last = (min(int(digits), 2**64 - 1) if digits else None for digits in match.group(1, 3))
+    return first, last, bool(match.group(2))
 
 
-def build_document(session, detail, turns_spec="", tail=0):
+def turn_range_text(turns):
+    first, last, is_range = turns
+    return "%s%s%s" % ("" if first is None else first, "-" if is_range else "", "" if last is None else last)
+
+
+def build_document(session, detail, turn_range=None, tail=0):
     conversation = parse(session, detail)
     events = conversation.events
     results = {e.call_id: e for e in events if e.kind == "result" and e.call_id}
@@ -1439,11 +1475,13 @@ def build_document(session, detail, turns_spec="", tail=0):
     turns = split_turns(events)
     total = len(turns) - 1
     first, last = 1, total
-    if turns_spec:
-        first, last = parse_turn_range(turns_spec, total)
+    if turn_range:
+        start, end, is_range = turn_range
+        start = 1 if start is None else start
+        first, last = max(start, 1), min(total if end is None and is_range else start if end is None else end, total)
     elif tail:
         first = max(1, total - tail + 1)
-    whole = not turns_spec and not tail
+    whole = not turn_range and not tail
 
     header = ["# " + session.title, ""]
     header.append("- tool: " + TOOL_LABEL[session.tool])
@@ -1465,7 +1503,7 @@ def build_document(session, detail, turns_spec="", tail=0):
         if not text:
             continue
         preview = next((one_line(e.text, 70) for e in turns[number] if e.kind == "user"), "")
-        stamp = local_time(next((e.ts for e in turns[number] if e.ts), ""))
+        stamp = first_stamp(turns[number])
         sections.append((number, text, preview, stamp))
     return "\n".join(header), sections, conversation.sources
 
@@ -1500,7 +1538,7 @@ def default_output_path(session, detail, turns, tail, document):
     no id. The content hash keeps an earlier copy, and the index printed for
     it, intact when a session that is still growing is read again."""
     safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", session.id)[:80]
-    suffix = ("-turns" + turns) if turns else ("-tail%d" % tail if tail else "")
+    suffix = ("-turns" + turn_range_text(turns)) if turns else ("-tail%d" % tail if tail else "")
     source = fnv1a(os.path.realpath(session.path))
     name = "%s-%s-%s-%s%s-%s.md" % (session.tool, safe_id, source, detail, suffix, fnv1a(document))
     return os.path.join(tempfile.gettempdir(), "session-reader", name)
@@ -1646,14 +1684,15 @@ def check_out(out, place, sources):
 
 
 def cmd_show(args):
+    turns = parse_turn_range(args.turns) if args.turns else None
     session = resolve_one(args.ref, args.tool, args.all)
-    header, sections, sources = build_document(session, args.detail, args.turns, args.tail)
+    header, sections, sources = build_document(session, args.detail, turns, args.tail)
     document, index = assemble(header, sections)
     if not args.out and (args.stdout or len(document) <= args.inline_limit):
         sys.stdout.write(document)
         return 0
 
-    out = args.out or default_output_path(session, args.detail, args.turns, args.tail, document)
+    out = args.out or default_output_path(session, args.detail, turns, args.tail, document)
     try:
         place = destination(out)
         if args.out:
@@ -1728,7 +1767,7 @@ def cmd_list(args):
             since = time.mktime(time.strptime(args.since, "%Y-%m-%d"))
         except ValueError:
             raise ReaderError("--since expects YYYY-MM-DD")
-        sessions = [s for s in sessions if s.updated >= since]
+        sessions = [s for s in sessions if s.updated >= int(since) * SECOND]
     sessions.sort(key=newest_first)
     total = len(sessions)
     sessions = sessions[: args.limit] if args.limit else sessions

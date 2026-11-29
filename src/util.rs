@@ -92,12 +92,17 @@ pub fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-pub fn mtime(path: &Path) -> f64 {
+/// Times are kept in nanoseconds, as files have them; 0 is none.
+pub const SECOND: i64 = 1_000_000_000;
+
+pub fn mtime(path: &Path) -> i64 {
     fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)
+        })
 }
 
 // ---- Python-compatible text handling
@@ -195,6 +200,7 @@ pub fn local_time(stamp: &str) -> String {
     };
     let part = |index: usize| found[index].parse::<u32>().unwrap_or(0);
     NaiveDate::from_ymd_opt(part(1) as i32, part(2), part(3))
+        .filter(|_| part(1) > 0)
         .and_then(|date| date.and_hms_opt(part(4), part(5), part(6)))
         .map(|naive| {
             Utc.from_utc_datetime(&naive)
@@ -205,26 +211,26 @@ pub fn local_time(stamp: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn epoch_time(epoch: f64) -> String {
-    if epoch == 0.0 {
+pub fn epoch_time(epoch: i64) -> String {
+    if epoch == 0 {
         return String::new();
     }
     Local
-        .timestamp_opt(epoch.floor() as i64, 0)
+        .timestamp_opt(epoch.div_euclid(SECOND), 0)
         .single()
         .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
 }
 
-/// Local midnight of `YYYY-MM-DD` as epoch seconds.
-pub fn local_midnight(date: &str) -> Option<f64> {
+/// Local midnight of `YYYY-MM-DD`.
+pub fn local_midnight(date: &str) -> Option<i64> {
     let naive = NaiveDate::parse_from_str(date, "%Y-%m-%d")
         .ok()?
         .and_hms_opt(0, 0, 0)?;
     Local
         .from_local_datetime(&naive)
         .earliest()
-        .map(|time| time.timestamp() as f64)
+        .map(|time| time.timestamp().saturating_mul(SECOND))
 }
 
 // ---- JSON
@@ -285,14 +291,19 @@ pub fn py_json_pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-/// `str(value)` for the scalar cases that reach output.
-pub fn py_str(value: &Value) -> String {
+/// Any JSON value as text: a string as it is, anything else as JSON.
+pub fn as_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
         other => py_json(other),
+    }
+}
+
+/// The value as text, or the default when it is missing or null.
+pub fn text_or(map: &Map<String, Value>, key: &str, default: &str) -> String {
+    match map.get(key) {
+        None | Some(Value::Null) => default.to_string(),
+        Some(value) => as_text(value),
     }
 }
 

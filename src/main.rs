@@ -19,6 +19,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use parse::Detail;
+use render::TurnRange;
 use store::{Session, Tool};
 use util::{
     EXIT_AMBIGUOUS, EXIT_NOT_FOUND, Identity, ReaderError, Result, char_len, identity, norm,
@@ -136,7 +137,12 @@ fn absolute(path: &Path) -> PathBuf {
 /// ids share their leading characters, and a transcript read by path may have
 /// no id. The content hash keeps an earlier copy, and the index printed for
 /// it, intact when a session that is still growing is read again.
-fn default_output_path(session: &Session, args: &ShowArgs, document: &str) -> PathBuf {
+fn default_output_path(
+    session: &Session,
+    args: &ShowArgs,
+    turns: Option<TurnRange>,
+    document: &str,
+) -> PathBuf {
     let safe_id: String = session
         .id
         .chars()
@@ -149,8 +155,8 @@ fn default_output_path(session: &Session, args: &ShowArgs, document: &str) -> Pa
         })
         .take(80)
         .collect();
-    let suffix = if !args.turns.is_empty() {
-        format!("-turns{}", args.turns)
+    let suffix = if let Some(turns) = turns {
+        format!("-turns{turns}")
     } else if args.tail > 0 {
         format!("-tail{}", args.tail)
     } else {
@@ -359,12 +365,16 @@ fn check_out(out: &Path, place: &Path, sources: &[PathBuf]) -> Result<()> {
 }
 
 fn cmd_show(args: &ShowArgs) -> Outcome {
+    let turns = match args.turns.as_str() {
+        "" => None,
+        spec => Some(spec.parse::<TurnRange>()?),
+    };
     let session = store::resolve_one(&args.reference, args.scope.tool, args.scope.all)?;
     let render::Document {
         header,
         sections,
         sources,
-    } = render::build_document(&session, args.detail, &args.turns, args.tail)?;
+    } = render::build_document(&session, args.detail, turns, args.tail)?;
     let (document, mut index) = render::assemble(&header, &sections);
     let length = char_len(&document);
     if args.out.is_empty() && (args.stdout || length <= args.inline_limit) {
@@ -372,7 +382,7 @@ fn cmd_show(args: &ShowArgs) -> Outcome {
     }
 
     let out = if args.out.is_empty() {
-        default_output_path(&session, args, &document)
+        default_output_path(&session, args, turns, &document)
     } else {
         PathBuf::from(&args.out)
     };

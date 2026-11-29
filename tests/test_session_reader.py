@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1682,6 +1683,81 @@ class ScriptOnlyTests(unittest.TestCase):
             self.assertEqual(handle.read(), "transcript")
         with open(alias) as handle:
             self.assertEqual(handle.read(), "copy")
+
+
+class ValueTests(StoreFixture):
+    """Values that are missing, of another type, or not what they claim to be."""
+
+    def transcript(self, name, records):
+        path = os.path.join(self.env["TMPDIR"], name)
+        write_jsonl(path, records)
+        return path
+
+    def test_a_turn_is_dated_by_its_first_readable_time(self):
+        def said(kind, text, stamp):
+            return {"type": kind, "sessionId": "s", "timestamp": stamp, "message": {"role": kind, "content": text}}
+
+        path = self.transcript("times.jsonl", [
+            said("user", "first", "soon"), said("assistant", "second", "2026-13-40T00:00:00Z"),
+            said("assistant", "third", "2026-01-02T03:04:05Z"), said("assistant", "fourth", "2026-05-06T07:08:09Z"),
+        ])
+        code, out, err = self.run_cli(path, "--tool", "claude")
+        self.assertEqual(code, 0, err)
+        self.assertIn("## Turn 1 — " + sr.local_time("2026-01-02T03:04:05Z") + "\n", out)
+
+    def test_turns_are_checked_before_anything_is_read(self):
+        for ref in (CLAUDE_ID, "nothing is called this"):
+            with self.subTest(ref=ref):
+                code, out, err = self.run_cli(ref, "--turns", "x")
+                self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+                self.assertIn("--turns expects", err)
+
+    def test_missing_names_and_other_types_are_not_spelled_as_python_does(self):
+        def item(**payload):
+            return {"timestamp": "2026-01-02T03:04:05Z", "type": "response_item", "payload": payload}
+
+        path = self.transcript("rollout-values.jsonl", [
+            item(type="message", role="user", content=[{"type": "input_text", "text": "question"}]),
+            item(type="message", role=None, content=[{"type": "input_text", "text": "no role"}]),
+            item(type="message", content=[{"type": "input_text", "text": "role left out"}]),
+            item(type="function_call", name=None, call_id="a", arguments={"command": True}),
+            item(type="function_call", call_id="b", arguments={"command": ["run", None, False, 2]}),
+            item(type="function_call_output", call_id="b", output=True),
+            {"timestamp": "t", "type": "event_msg", "payload": {"type": "turn_aborted", "reason": None}},
+        ])
+        code, out, err = self.run_cli(path, "--detail", "full")
+        self.assertEqual(code, 0, err)
+        for expected in ("> [note] [?] no role", "> [note] [?] role left out", "- → ?: true", "- → ?: run null false 2",
+                         "turn aborted (interrupted)", "  ```\n  true\n  ```"):
+            self.assertIn(expected, out)
+        for python in ("None", "True", "False"):
+            self.assertNotIn(python, out)
+
+    def test_sessions_a_moment_apart_are_listed_in_order(self):
+        projects = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-moment")
+        ids = ["aaaaaaaa-0000-4000-8000-00000000000%d" % number for number in (1, 2, 3)]
+        moment = 1_900_000_000_000_000_000
+        for sid, later in zip(ids, (0, 200, 100)):
+            path = os.path.join(projects, sid + ".jsonl")
+            write_jsonl(path, [{"type": "user", "sessionId": sid, "cwd": "/work/moment", "message": {"content": "hello"}}])
+            os.utime(path, ns=(moment + later, moment + later))
+            if os.stat(path).st_mtime_ns != moment + later:
+                self.skipTest("this file system does not keep nanoseconds")
+        code, out, err = self.run_cli("list", "--cwd", "/work/moment", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s["id"] for s in json.loads(out)], [ids[1], ids[2], ids[0]])
+
+    def test_a_saved_slice_is_named_by_its_turns_not_their_spelling(self):
+        names = set()
+        for spelling in ("1-2", "01-002"):
+            code, out, err = self.run_cli(CLAUDE_ID, "--turns", spelling, "--inline-limit", "0")
+            self.assertEqual(code, 0, err)
+            names.add(re.search(r"written to:\n(.*)", out).group(1))
+        self.assertEqual(len(names), 1)
+        self.assertIn("-turns1-2-", names.pop())
+        code, out, err = self.run_cli(CLAUDE_ID, "--turns", "9" * 30 + "-", "--inline-limit", "0")
+        self.assertEqual(code, 0, err)
+        self.assertIn("-turns%d--" % (2**64 - 1), out)
 
 
 class ArgumentTests(StoreFixture):

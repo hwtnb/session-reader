@@ -48,14 +48,13 @@ fn fence(text: &str, indent: &str) -> String {
     format!("{indent}{ticks}\n{body}\n{indent}{ticks}")
 }
 
+/// The local time of the first event that has a readable one.
 fn first_stamp(events: &[Ev]) -> String {
-    local_time(
-        events
-            .iter()
-            .map(|event| event.ts.as_str())
-            .find(|ts| !ts.is_empty())
-            .unwrap_or(""),
-    )
+    events
+        .iter()
+        .map(|event| local_time(&event.ts))
+        .find(|stamp| !stamp.is_empty())
+        .unwrap_or_default()
 }
 
 fn render_turn(
@@ -197,27 +196,65 @@ fn render_turn(
     out
 }
 
-fn parse_turn_range(spec: &str, total: usize) -> Result<(usize, usize)> {
-    static RANGE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d*)(-?)(\d*)$").unwrap());
-    let invalid = || ReaderError::new(format!("--turns expects N, A-B, A- or -B (got \"{spec}\")"));
-    let found = RANGE_RE
-        .captures(spec)
-        .filter(|found| !found[1].is_empty() || !found[3].is_empty())
-        .ok_or_else(invalid)?;
-    let number = |text: &str| text.parse::<usize>().map_err(|_| invalid());
-    let first = if found[1].is_empty() {
-        1
-    } else {
-        number(&found[1])?
-    };
-    let last = if !found[3].is_empty() {
-        number(&found[3])?
-    } else if !found[2].is_empty() {
-        total
-    } else {
-        first
-    };
-    Ok((first.max(1), last.min(total)))
+/// The turns asked for with `--turns`: N, A-B, A- or -B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnRange {
+    first: Option<u64>,
+    last: Option<u64>,
+    /// Written with a `-`, so a side left out reaches the end.
+    open: bool,
+}
+
+impl std::str::FromStr for TurnRange {
+    type Err = ReaderError;
+
+    fn from_str(spec: &str) -> Result<Self> {
+        static RANGE_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^(\d*)(-?)(\d*)$").unwrap());
+        let found = RANGE_RE
+            .captures(spec)
+            .filter(|found| !found[1].is_empty() || !found[3].is_empty())
+            .ok_or_else(|| {
+                ReaderError::new(format!("--turns expects N, A-B, A- or -B (got \"{spec}\")"))
+            })?;
+        // Only digits, so what does not fit is too large.
+        let number =
+            |digits: &str| (!digits.is_empty()).then(|| digits.parse().unwrap_or(u64::MAX));
+        Ok(Self {
+            first: number(&found[1]),
+            last: number(&found[3]),
+            open: !found[2].is_empty(),
+        })
+    }
+}
+
+impl std::fmt::Display for TurnRange {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(first) = self.first {
+            write!(out, "{first}")?;
+        }
+        if self.open {
+            out.write_str("-")?;
+        }
+        if let Some(last) = self.last {
+            write!(out, "{last}")?;
+        }
+        Ok(())
+    }
+}
+
+impl TurnRange {
+    /// The first and last turn it covers of `total`.
+    fn within(self, total: usize) -> (usize, usize) {
+        let turn = |number: u64| usize::try_from(number).unwrap_or(usize::MAX);
+        let first = self.first.map_or(1, turn);
+        let last = match self.last {
+            Some(last) => turn(last),
+            None if self.open => total,
+            None => first,
+        };
+        (first.max(1), last.min(total))
+    }
 }
 
 pub struct Section {
@@ -238,7 +275,7 @@ pub struct Document {
 pub fn build_document(
     session: &Session,
     detail: Detail,
-    turns_spec: &str,
+    range: Option<TurnRange>,
     tail: usize,
 ) -> Result<Document> {
     let conversation = parse(session.tool, Path::new(&session.path), detail)?;
@@ -262,12 +299,12 @@ pub fn build_document(
     }
     let total = turns.len() - 1;
     let (mut first, mut last) = (1, total);
-    if !turns_spec.is_empty() {
-        (first, last) = parse_turn_range(turns_spec, total)?;
+    if let Some(range) = range {
+        (first, last) = range.within(total);
     } else if tail > 0 {
         first = (total + 1).saturating_sub(tail).max(1);
     }
-    let whole = turns_spec.is_empty() && tail == 0;
+    let whole = range.is_none() && tail == 0;
 
     let mut header = vec![
         format!("# {}", session.title()),
@@ -290,7 +327,7 @@ pub fn build_document(
     if !session.cwd.is_empty() {
         header.push(format!("- cwd: {}", session.cwd));
     }
-    if session.updated != 0.0 {
+    if session.updated != 0 {
         header.push(format!("- updated: {}", epoch_time(session.updated)));
     }
     header.push(format!("- source: {}", session.path));
@@ -363,13 +400,19 @@ mod tests {
 
     #[test]
     fn turn_ranges() {
-        assert_eq!(parse_turn_range("3", 10).unwrap(), (3, 3));
-        assert_eq!(parse_turn_range("3-5", 10).unwrap(), (3, 5));
-        assert_eq!(parse_turn_range("3-", 10).unwrap(), (3, 10));
-        assert_eq!(parse_turn_range("-5", 10).unwrap(), (1, 5));
-        assert_eq!(parse_turn_range("8-20", 10).unwrap(), (8, 10));
-        assert!(parse_turn_range("-", 10).is_err());
-        assert!(parse_turn_range("a-b", 10).is_err());
+        let within = |spec: &str| spec.parse::<TurnRange>().map(|range| range.within(10));
+        assert_eq!(within("3").unwrap(), (3, 3));
+        assert_eq!(within("3-5").unwrap(), (3, 5));
+        assert_eq!(within("3-").unwrap(), (3, 10));
+        assert_eq!(within("-5").unwrap(), (1, 5));
+        assert_eq!(within("8-20").unwrap(), (8, 10));
+        assert_eq!(within("0").unwrap(), (1, 0));
+        assert_eq!(within("99999999999999999999999").unwrap().1, 10);
+        assert!(within("-").is_err());
+        assert!(within("a-b").is_err());
+        for (spec, text) in [("03-005", "3-5"), ("3-", "3-"), ("-5", "-5"), ("7", "7")] {
+            assert_eq!(spec.parse::<TurnRange>().unwrap().to_string(), text);
+        }
     }
 
     #[test]
