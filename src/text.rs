@@ -1,0 +1,172 @@
+//! Text as it is compared, shortened and counted.
+
+use unicode_normalization::UnicodeNormalization;
+
+/// White space, including the four ASCII separators (U+001C to U+001F).
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+pub fn trim(text: &str) -> &str {
+    text.trim_matches(is_space)
+}
+
+pub fn trim_start(text: &str) -> &str {
+    text.trim_start_matches(is_space)
+}
+
+/// Collapse whitespace runs; `limit` 0 means no truncation.
+pub fn one_line(text: &str, limit: usize) -> String {
+    let joined = text
+        .split(is_space)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if limit > 0 && joined.chars().count() > limit {
+        let mut cut: String = joined.chars().take(limit - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        joined
+    }
+}
+
+pub fn char_len(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// The first `count` characters.
+pub fn take_chars(text: &str, count: usize) -> &str {
+    match text.char_indices().nth(count) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
+}
+
+/// Key for name comparison: NFKC, full case folding, single spaces.
+pub fn norm(text: &str) -> String {
+    // Lower, upper, lower folds case fully: ß, ẞ and SS all meet. It would
+    // also merge the dotless ı with i, and lowercasing makes the sigma that
+    // ends a word a different one.
+    let folded = text
+        .nfkc()
+        .collect::<String>()
+        .split('ı')
+        .map(|part| part.to_lowercase().to_uppercase().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("ı")
+        .replace('ς', "σ");
+    one_line(&folded, 0)
+}
+
+pub fn dedupe<I: IntoIterator<Item = String>>(values: I) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        let value = trim(&value).to_string();
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// With a comma between groups of three digits.
+pub fn thousands(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// FNV-1a, 32 bits, as eight hex digits. It is part of the names of saved
+/// transcripts, so the fallback script computes the same.
+pub fn fnv1a(text: &str) -> String {
+    let mut value: u32 = 0x811C_9DC5;
+    for byte in text.bytes() {
+        value = (value ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("{value:08x}")
+}
+
+/// Percent-encode everything but unreserved characters and `/`.
+pub fn url_quote(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"_.-~/".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub fn url_unquote(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let decoded = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                index += 3;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_collapses_and_truncates_by_character() {
+        assert_eq!(one_line("  a\n\tb  c ", 0), "a b c");
+        assert_eq!(one_line("日本語のテキスト", 4), "日本語…");
+        assert_eq!(one_line("abcd", 4), "abcd");
+    }
+
+    #[test]
+    fn thousands_groups_digits() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1234), "1,234");
+        assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn fnv1a_matches_reference_vectors() {
+        assert_eq!(fnv1a(""), "811c9dc5");
+        assert_eq!(fnv1a("a"), "e40c292c");
+        assert_eq!(fnv1a("foobar"), "bf9cf968");
+    }
+
+    #[test]
+    fn norm_folds_case_and_width() {
+        assert_ne!(norm("Isı"), norm("Isi"));
+        assert!(norm("ΟΔΟΣ1").contains(&norm("οδος")));
+        assert_eq!(norm("Straße  PLAN"), norm("STRASSE plan"));
+        assert_eq!(norm("STRAẞE"), norm("strasse"));
+        assert_eq!(norm("ｐａｒｓｅｒ"), "parser");
+    }
+
+    #[test]
+    fn url_round_trip() {
+        assert_eq!(url_quote("/a b/é.db"), "/a%20b/%C3%A9.db");
+        assert_eq!(url_unquote("/a%20b/%C3%A9.db"), "/a b/é.db");
+    }
+}

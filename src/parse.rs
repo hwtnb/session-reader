@@ -7,11 +7,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::error::Result;
+use crate::files::{unreadable_count, unreadable_folder};
+use crate::json::{self, as_text, is_set, str_field, text_or};
+use crate::lines::JsonLines;
 use crate::store::{LogId, REMINDER_RE, Tool, codex_find_log, codex_log_ids};
-use crate::util::{
-    Result, as_text, char_len, is_py_space, json_lines, one_line, py_json, py_json_pretty, py_trim,
-    py_trim_start, str_field, take_chars, text_or, truthy, unreadable_count, unreadable_folder,
-};
+use crate::text::{char_len, is_space, one_line, take_chars, trim, trim_start};
 
 pub const RESULT_EXCERPT: usize = 600;
 const CALL_SUMMARY: usize = 200;
@@ -112,7 +113,7 @@ impl Ev {
         if detail == Detail::Full {
             event.raw = match input {
                 Value::String(text) => text.clone(),
-                other => py_json_pretty(other),
+                other => json::pretty(other),
             };
         }
         event
@@ -199,7 +200,7 @@ fn summarize_input(value: &Value) -> String {
             return one_line(&as_text(&picked), CALL_SUMMARY);
         }
     }
-    one_line(&py_json(value), CALL_SUMMARY)
+    one_line(&json::compact(value), CALL_SUMMARY)
 }
 
 /// Text of a content value that may be a string or a list of typed blocks.
@@ -254,7 +255,7 @@ fn claude_user_text(text: &str, is_meta: bool, ts: &str, detail: Detail) -> Opti
         LazyLock::new(|| Regex::new(r"(?s)<command-name>(.*?)</command-name>").unwrap());
     static ARGS_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<command-args>(.*?)</command-args>").unwrap());
-    let stripped = py_trim_start(text);
+    let stripped = trim_start(text);
     if stripped.starts_with("[Request interrupted") {
         return Some(Ev::new(Kind::Note, stripped, ts));
     }
@@ -273,15 +274,15 @@ fn claude_user_text(text: &str, is_meta: bool, ts: &str, detail: Detail) -> Opti
     {
         let args = ARGS_RE
             .captures(&text)
-            .map(|found| py_trim(&found[1]).to_string())
+            .map(|found| trim(&found[1]).to_string())
             .unwrap_or_default();
-        text = py_trim(&format!("{} {args}", py_trim(&name[1]))).to_string();
+        text = trim(&format!("{} {args}", trim(&name[1]))).to_string();
     }
     // Whether this is a user message must not depend on the detail level, or
     // turn numbers would differ between levels.
-    let visible = py_trim(&REMINDER_RE.replace_all(&text, "")).to_string();
+    let visible = trim(&REMINDER_RE.replace_all(&text, "")).to_string();
     if visible.is_empty() {
-        return (!py_trim(&text).is_empty()).then(|| Ev::new(Kind::Note, text, ts).at(2));
+        return (!trim(&text).is_empty()).then(|| Ev::new(Kind::Note, text, ts).at(2));
     }
     Some(Ev::new(
         Kind::User,
@@ -300,14 +301,14 @@ fn parse_claude(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
     // For each event, whether it came from a sidechain record.
     let mut sides: Vec<bool> = Vec::new();
     let mut side = false;
-    for record in json_lines(path)? {
+    for record in JsonLines::open(path)? {
         let record = record?;
         sides.resize(events.len(), side);
         let kind = str_field(&record, "type");
         if !matches!(kind, "user" | "assistant") {
             continue;
         }
-        side = truthy(record.get("isSidechain"));
+        side = is_set(record.get("isSidechain"));
         let ts = str_field(&record, "timestamp");
         let content = record
             .get("message")
@@ -321,10 +322,10 @@ fn parse_claude(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
         if kind == "assistant" {
             for block in blocks.iter().filter_map(Value::as_object) {
                 match str_field(block, "type") {
-                    "text" if !py_trim(str_field(block, "text")).is_empty() => {
+                    "text" if !trim(str_field(block, "text")).is_empty() => {
                         events.push(Ev::new(Kind::Assistant, str_field(block, "text"), ts));
                     }
-                    "thinking" if !py_trim(str_field(block, "thinking")).is_empty() => {
+                    "thinking" if !trim(str_field(block, "thinking")).is_empty() => {
                         events.push(Ev::thinking(str_field(block, "thinking"), ts, detail));
                     }
                     "tool_use" | "server_tool_use" => {
@@ -342,7 +343,7 @@ fn parse_claude(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
             }
             continue;
         }
-        if truthy(record.get("isCompactSummary")) {
+        if is_set(record.get("isCompactSummary")) {
             events.push(Ev::new(Kind::Note, COMPACTED, ts));
             if detail == Detail::Full {
                 events.push(Ev::new(Kind::Note, flatten_content(content), ts).at(2));
@@ -353,7 +354,7 @@ fn parse_claude(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
             match str_field(block, "type") {
                 "text" => events.extend(claude_user_text(
                     str_field(block, "text"),
-                    truthy(record.get("isMeta")),
+                    is_set(record.get("isMeta")),
                     ts,
                     detail,
                 )),
@@ -404,13 +405,13 @@ const CODEX_INJECTED_HEADING: &str = "# AGENTS.md instructions";
 /// True when text starts with `<name>` or `<name ...>` for one of the names;
 /// `<name-more>` is a different tag.
 fn opens_with_tag(text: &str, names: &[&str]) -> bool {
-    let Some(text) = py_trim_start(text).strip_prefix('<') else {
+    let Some(text) = trim_start(text).strip_prefix('<') else {
         return false;
     };
     names.iter().any(|name| {
         text.strip_prefix(name)
             .and_then(|after| after.chars().next())
-            .is_some_and(|after| after == '>' || is_py_space(after))
+            .is_some_and(|after| after == '>' || is_space(after))
     })
 }
 const CODEX_CALL_TYPES: [&str; 5] = [
@@ -425,7 +426,7 @@ const CODEX_CALL_TYPES: [&str; 5] = [
 fn codex_output(output: Option<&Value>) -> (String, Option<i64>) {
     let text = match output {
         Some(Value::Array(_)) => flatten_content(output),
-        Some(value @ Value::Object(_)) => py_json(value),
+        Some(value @ Value::Object(_)) => json::compact(value),
         Some(Value::String(text)) => {
             if text.starts_with('{')
                 && let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(text)
@@ -447,7 +448,7 @@ fn codex_output(output: Option<&Value>) -> (String, Option<i64>) {
 
 fn first_truthy<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     keys.iter()
-        .find_map(|key| map.get(*key).filter(|value| truthy(Some(value))))
+        .find_map(|key| map.get(*key).filter(|value| is_set(Some(value))))
 }
 
 /// One rollout file. Ordinals number a conversation's records across the logs
@@ -495,7 +496,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
     let mut first_ordinal = None;
     let mut next_ordinal = 0;
     let mut seen_meta = false;
-    for record in json_lines(path)? {
+    for record in JsonLines::open(path)? {
         let record = record?;
         if let Some(ordinal) = record.get("ordinal").and_then(Value::as_u64) {
             next_ordinal = ordinal.saturating_add(1);
@@ -534,7 +535,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
         if ptype == "message" {
             let role = text_or(payload, "role", "?");
             let text = flatten_content(payload.get("content"));
-            if py_trim(&text).is_empty() {
+            if trim(&text).is_empty() {
                 continue;
             }
             if role == "assistant" {
@@ -542,7 +543,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
             } else if role == "user" {
                 let notable = opens_with_tag(&text, &CODEX_NOTABLE_TAGS);
                 let injected = opens_with_tag(&text, &CODEX_INJECTED_TAGS)
-                    || py_trim_start(&text).starts_with(CODEX_INJECTED_HEADING);
+                    || trim_start(&text).starts_with(CODEX_INJECTED_HEADING);
                 if notable || injected {
                     events.push(
                         Ev::new(Kind::Note, summarized(&text, detail), ts).at(if notable {
@@ -564,7 +565,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
                     .map(as_text)
                     .unwrap_or_default();
             }
-            if !py_trim(&text).is_empty() {
+            if !trim(&text).is_empty() {
                 events.push(
                     Ev::new(
                         Kind::Note,
@@ -579,7 +580,7 @@ fn parse_codex_log(path: &Path, detail: Detail, before: Option<u64>) -> Result<C
             if text.is_empty() {
                 text = flatten_content(payload.get("content"));
             }
-            if !py_trim(&text).is_empty() {
+            if !trim(&text).is_empty() {
                 events.push(Ev::thinking(&text, ts, detail));
             }
         } else if CODEX_CALL_TYPES.contains(&ptype) {
@@ -698,7 +699,7 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
         LazyLock::new(|| Regex::new(r"\AThe current local time is:[^\n]*\n*").unwrap());
     let mut events = Vec::new();
     let mut pending: VecDeque<String> = VecDeque::new();
-    for record in json_lines(path)? {
+    for record in JsonLines::open(path)? {
         let record = record?;
         let kind = str_field(&record, "type");
         let ts = str_field(&record, "created_at");
@@ -714,14 +715,14 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
                     // The metadata block holds what @[Quote]-style mentions and uploads refer to.
                     let extra = METADATA_RE
                         .captures(&content)
-                        .map(|meta| py_trim(&LOCAL_TIME_RE.replace(&meta[1], "")).to_string())
+                        .map(|meta| trim(&LOCAL_TIME_RE.replace(&meta[1], "")).to_string())
                         .unwrap_or_default();
                     if !extra.is_empty() {
                         text.push_str("\n\n[attached context]\n");
                         text.push_str(&extra);
                     }
                 }
-                if truthy(record.get("media")) {
+                if is_set(record.get("media")) {
                     text.push_str("\n[media attached]");
                 }
                 events.push(Ev::new(Kind::User, text, ts));
@@ -732,7 +733,7 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
                 if !thinking.is_empty() {
                     events.push(Ev::thinking(thinking, ts, detail));
                 }
-                if !py_trim(&content).is_empty() {
+                if !trim(&content).is_empty() {
                     events.push(Ev::new(Kind::Assistant, content, ts));
                 }
                 let step = text_or(&record, "step_index", "?");
@@ -753,12 +754,12 @@ fn parse_antigravity(path: &Path, detail: Detail) -> Result<Vec<Ev>> {
             "GENERIC" => {
                 // Tool results carry no call id; they follow their calls in order.
                 let call_id = pending.pop_front().unwrap_or_default();
-                if let Some(error) = record.get("error").filter(|error| truthy(Some(error))) {
+                if let Some(error) = record.get("error").filter(|error| is_set(Some(error))) {
                     content.push_str(&format!("\n[error] {}", as_text(error)));
                 }
                 events.push(Ev::result(&content, &call_id, ts, detail));
             }
-            _ if !py_trim(&content).is_empty() => {
+            _ if !trim(&content).is_empty() => {
                 events.push(Ev::new(Kind::Note, summarized(&content, detail), ts).at(1));
             }
             _ => {}

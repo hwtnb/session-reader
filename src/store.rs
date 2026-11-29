@@ -13,11 +13,14 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::util::{
-    self, EXIT_AMBIGUOUS, EXIT_NOT_FOUND, Identity, ReaderError, Result, dedupe, display, env_or,
-    epoch_time, glob, home, identity, is_file, json_lines, mtime, norm, one_line, parse_record,
-    py_trim, str_field, truthy, url_quote, url_unquote, warn,
+use crate::error::{Error, Result, warn};
+use crate::files::{
+    self, FileId, display, env_or, expand_user, file_id, glob, home, is_file, mtime,
 };
+use crate::json::{is_set, parse_record, str_field};
+use crate::lines::JsonLines;
+use crate::text::{dedupe, norm, one_line, trim, url_quote, url_unquote};
+use crate::time::{SECOND, epoch_time};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Tool {
@@ -229,7 +232,7 @@ fn open_db(path: &Path, report: bool) -> Option<Connection> {
         }
     }
     if report {
-        warn(&format!(
+        warn(format_args!(
             "cannot open {} ({last}); falling back to file scan",
             path.display()
         ));
@@ -258,7 +261,7 @@ fn column_number(value: ValueRef<'_>) -> f64 {
 /// Seconds, as a database has them, in nanoseconds.
 fn column_time(value: ValueRef<'_>) -> i64 {
     match value {
-        ValueRef::Integer(seconds) => seconds.saturating_mul(util::SECOND),
+        ValueRef::Integer(seconds) => seconds.saturating_mul(SECOND),
         // The cast stops at the ends of the range and takes NaN for 0.
         other => (column_number(other) * 1e9) as i64,
     }
@@ -376,7 +379,7 @@ fn claude_meta(path: &Path) -> std::io::Result<ClaudeMeta> {
                 if let Some(content) = content
                     && meta.preview.is_empty()
                     && str_field(&record, "type") == "user"
-                    && !truthy(record.get("isMeta"))
+                    && !is_set(record.get("isMeta"))
                     && !content.starts_with('<')
                 {
                     meta.preview = one_line(&REMINDER_RE.replace_all(content, ""), 100);
@@ -468,13 +471,11 @@ fn claude_by_desktop_id(local_id: &str) -> Result<Vec<Session>> {
             .and_then(Value::as_str)
             .filter(|title| !title.is_empty())
             .unwrap_or("untitled");
-        return Err(ReaderError::with_code(
-            format!(
-                "Claude desktop session {local_id} ({title}) has no transcript file under {}",
-                claude_root().join("projects").display()
-            ),
-            EXIT_NOT_FOUND,
-        ));
+        return Err(Error::DesktopSessionWithoutLog {
+            id: local_id.to_string(),
+            title: title.to_string(),
+            projects: claude_root().join("projects"),
+        });
     }
     Ok(found)
 }
@@ -622,7 +623,7 @@ fn codex_from_files(id_prefix: &str) -> Vec<Session> {
     let mut names: HashMap<String, String> = HashMap::new();
     let index = codex_names_file();
     if index.is_file()
-        && let Ok(records) = json_lines(&index)
+        && let Ok(records) = JsonLines::open(&index)
     {
         // Names are optional, so an unreadable index is not an error.
         for record in records.map_while(Result::ok) {
@@ -745,7 +746,7 @@ fn codex_sessions(id_prefix: &str, include_subagents: bool) -> Vec<Session> {
             sessions
         }
         Err(error) => {
-            warn(&format!(
+            warn(format_args!(
                 "Codex index query failed ({error}); falling back to file scan"
             ));
             codex_from_files(id_prefix)
@@ -839,7 +840,7 @@ fn antigravity_summaries() -> (HashMap<String, String>, HashMap<String, String>)
         Ok(())
     };
     if let Err(error) = read() {
-        warn(&format!("Antigravity summaries query failed ({error})"));
+        warn(format_args!("Antigravity summaries query failed ({error})"));
     }
     (titles, workspaces)
 }
@@ -931,20 +932,20 @@ fn codex_recorded() -> Vec<String> {
 /// files are when a link or the index leads elsewhere. A link that leads to
 /// none of them protects nothing: a conversation's own files can link to any
 /// folder.
-pub fn places() -> HashSet<Identity> {
+pub fn places() -> HashSet<FileId> {
     let roots = [
         claude_root(),
         claude_desktop_root(),
         codex_root(),
         antigravity_root(),
     ];
-    let mut places: HashSet<Identity> = roots.iter().filter_map(|root| identity(root)).collect();
+    let mut places: HashSet<FileId> = roots.iter().filter_map(|root| file_id(root)).collect();
     let mut seen = HashSet::new();
     for (root, path) in store_files() {
         let exists = is_file(&path);
         if !path.starts_with(&root) {
             if exists {
-                places.extend(identity(&path));
+                places.extend(file_id(&path));
             }
             continue;
         }
@@ -957,7 +958,7 @@ pub fn places() -> HashSet<Identity> {
                 break;
             }
             if part.is_symlink() {
-                places.extend(identity(part));
+                places.extend(file_id(part));
             }
         }
     }
@@ -972,7 +973,7 @@ pub fn places() -> HashSet<Identity> {
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut companion = real.clone().into_os_string();
             companion.push(suffix);
-            places.extend(identity(Path::new(&companion)));
+            places.extend(file_id(Path::new(&companion)));
         }
     }
     places
@@ -995,7 +996,7 @@ pub fn all_sessions(tools: &[Tool], id_prefix: &str, include_subagents: bool) ->
 }
 
 fn sniff_tool(path: &Path) -> Result<Tool> {
-    for (count, record) in json_lines(path)?.enumerate() {
+    for (count, record) in JsonLines::open(path)?.enumerate() {
         let record = record?;
         if record.contains_key("step_index") {
             return Ok(Tool::Antigravity);
@@ -1015,10 +1016,7 @@ fn sniff_tool(path: &Path) -> Result<Tool> {
             break;
         }
     }
-    Err(ReaderError::new(format!(
-        "{} does not look like a Claude, Codex or Antigravity transcript",
-        path.display()
-    )))
+    Err(Error::NotATranscript(path.to_path_buf()))
 }
 
 /// Resolve a reference: a transcript path, a session id (bare, local_<uuid>,
@@ -1028,15 +1026,13 @@ pub fn resolve(
     tool: Option<Tool>,
     include_subagents: bool,
 ) -> Result<(Vec<Session>, &'static str)> {
-    let mut reference = py_trim(reference)
-        .trim_matches(['`', '"', '\''])
-        .to_string();
+    let mut reference = trim(reference).trim_matches(['`', '"', '\'']).to_string();
     if reference.is_empty() {
-        return Err(ReaderError::new("empty session reference"));
+        return Err(Error::EmptyReference);
     }
     let mut tools: Vec<Tool> = tool.map_or_else(|| Tool::ALL.to_vec(), |tool| vec![tool]);
 
-    let expanded = util::expand_user(&reference);
+    let expanded = expand_user(&reference);
     if is_file(&expanded) {
         let file_name = expanded
             .file_name()
@@ -1058,7 +1054,7 @@ pub fn resolve(
             session.id = thread.0;
         }
         if tool == Tool::Claude && file_name.ends_with(".jsonl") {
-            let meta = claude_meta(&expanded).map_err(|_| util::unreadable(&expanded))?;
+            let meta = claude_meta(&expanded).map_err(|_| Error::Unreadable(expanded.clone()))?;
             session.names = dedupe([meta.custom_title, meta.ai_title, meta.agent_name]);
             session.cwd = meta.cwd;
             session.preview = meta.preview;
@@ -1072,9 +1068,7 @@ pub fn resolve(
             .last()
             .map(|found| found.as_str().to_string())
         else {
-            return Err(ReaderError::new(format!(
-                "no session id found in link: {reference}"
-            )));
+            return Err(Error::LinkWithoutId(reference));
         };
         if tool.is_none()
             && let Some(hinted) = Tool::from_scheme(&scheme[1].to_lowercase())
@@ -1123,43 +1117,28 @@ pub fn resolve_one(
 ) -> Result<Session> {
     let (mut sessions, how) = resolve(reference, tool, include_subagents)?;
     if sessions.is_empty() {
-        if let Some(error) = util::unreadable_folder(0) {
+        if let Some(error) = files::unreadable_folder(0) {
             return Err(error);
         }
-        return Err(ReaderError::with_code(
-            format!(
-                "no session matches \"{reference}\". Try `list --query <part of the name>`, or pass --tool."
-            ),
-            EXIT_NOT_FOUND,
-        ));
+        return Err(Error::NoMatch(reference.to_string()));
     }
     if sessions.len() > 1 {
         sort_newest_first(&mut sessions);
-        let shown = &sessions[..sessions.len().min(30)];
-        return Err(ReaderError::with_code(
-            format!(
-                "{} sessions match \"{reference}\" ({how}). Pick one and pass its id:\n{}",
-                sessions.len(),
-                format_table(shown)
-            ),
-            EXIT_AMBIGUOUS,
-        ));
+        return Err(Error::Ambiguous {
+            reference: reference.to_string(),
+            by: how,
+            sessions,
+        });
     }
     let mut session = sessions.remove(0);
     if session.tool == Tool::Codex {
-        let mark = util::unreadable_count();
+        let mark = files::unreadable_count();
         let located = codex_locate(&session.id, &session.path);
         if located.is_empty() {
-            if let Some(error) = util::unreadable_folder(mark) {
+            if let Some(error) = files::unreadable_folder(mark) {
                 return Err(error);
             }
-            return Err(ReaderError::with_code(
-                format!(
-                    "Codex thread {} is indexed but its rollout file is missing",
-                    session.id
-                ),
-                EXIT_NOT_FOUND,
-            ));
+            return Err(Error::LogMissing(session.id));
         }
         session.path = located;
     }

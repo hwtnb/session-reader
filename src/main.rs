@@ -5,26 +5,31 @@
 //! arguments and print the same bytes; `tests/test_session_reader.py` checks
 //! that when `SESSION_READER_BIN` points at this binary.
 
+mod error;
+mod files;
+mod json;
+mod lines;
 mod parse;
 mod render;
 mod store;
-mod util;
+mod text;
+mod time;
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
+use error::{Error, Exit, Result};
+use files::{FileId, file_id};
 use parse::Detail;
 use render::TurnRange;
 use store::{Session, Tool};
-use util::{
-    EXIT_AMBIGUOUS, EXIT_NOT_FOUND, Identity, ReaderError, Result, char_len, identity, norm,
-    thousands,
-};
+use text::{char_len, norm, thousands};
 
 const INLINE_LIMIT: usize = 20000;
 /// Index entries printed from each end of a very long session.
@@ -127,7 +132,7 @@ struct ListArgs {
     json: bool,
 }
 
-type Outcome = Result<(String, i32)>;
+type Outcome = Result<(String, Exit)>;
 
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -162,14 +167,14 @@ fn default_output_path(
     } else {
         String::new()
     };
-    let source = util::canonicalize(Path::new(&session.path))
-        .map_or_else(|_| session.path.clone(), |path| util::display(&path));
+    let source = files::canonicalize(Path::new(&session.path))
+        .map_or_else(|_| session.path.clone(), |path| files::display(&path));
     std::env::temp_dir().join("session-reader").join(format!(
         "{}-{safe_id}-{}-{}{suffix}-{}.md",
         session.tool.as_str(),
-        util::fnv1a(&source),
+        text::fnv1a(&source),
         args.detail.as_str(),
-        util::fnv1a(document)
+        text::fnv1a(document)
     ))
 }
 
@@ -215,7 +220,7 @@ fn real_folder(mut folder: &Path) -> std::io::Result<PathBuf> {
     if !folder.is_dir() {
         return Err(std::io::ErrorKind::NotADirectory.into());
     }
-    let mut real = util::canonicalize(folder)?;
+    let mut real = files::canonicalize(folder)?;
     real.extend(missing.into_iter().rev());
     Ok(real)
 }
@@ -317,10 +322,10 @@ fn create_draft(folder: &Path) -> std::io::Result<(fs::File, PathBuf)> {
 }
 
 /// Whether a path, or a folder on the way to it, is one of `places`.
-fn leads_through(path: &Path, places: &HashSet<Identity>) -> bool {
+fn leads_through(path: &Path, places: &HashSet<FileId>) -> bool {
     let mut path = path.to_path_buf();
     loop {
-        if identity(&path).is_some_and(|found| places.contains(&found)) {
+        if file_id(&path).is_some_and(|found| places.contains(&found)) {
             return true;
         }
         if path.ends_with("..") {
@@ -345,21 +350,15 @@ fn in_stores(out: &Path, place: &Path) -> bool {
 /// Refuse to replace what cannot be made again: a transcript being read, or
 /// anything else the tools keep. `place` is the destination of `out`.
 fn check_out(out: &Path, place: &Path, sources: &[PathBuf]) -> Result<()> {
-    let existing = identity(place);
+    let existing = file_id(place);
     if let Some(source) = sources
         .iter()
-        .find(|source| existing.is_some() && identity(source) == existing)
+        .find(|source| existing.is_some() && file_id(source) == existing)
     {
-        return Err(ReaderError::new(format!(
-            "--out points at the transcript being read ({}); choose another path",
-            source.display()
-        )));
+        return Err(Error::OutIsSource(source.clone()));
     }
     if place.exists() && !place.is_dir() && in_stores(out, place) {
-        return Err(ReaderError::new(format!(
-            "--out points at a file of the session stores ({}); choose another path",
-            out.display()
-        )));
+        return Err(Error::OutInStores(out.to_path_buf()));
     }
     Ok(())
 }
@@ -378,7 +377,7 @@ fn cmd_show(args: &ShowArgs) -> Outcome {
     let (document, mut index) = render::assemble(&header, &sections);
     let length = char_len(&document);
     if args.out.is_empty() && (args.stdout || length <= args.inline_limit) {
-        return Ok((document, 0));
+        return Ok((document, Exit::Done));
     }
 
     let out = if args.out.is_empty() {
@@ -386,12 +385,7 @@ fn cmd_show(args: &ShowArgs) -> Outcome {
     } else {
         PathBuf::from(&args.out)
     };
-    let cannot_write = |_| {
-        ReaderError::new(format!(
-            "cannot write the transcript to {}; pass --out <writable path>",
-            out.display()
-        ))
-    };
+    let cannot_write = |_| Error::CannotWrite(out.clone());
     let place = destination(&out).map_err(cannot_write)?;
     if !args.out.is_empty() {
         check_out(&out, &place, &sources)?;
@@ -423,13 +417,13 @@ fn cmd_show(args: &ShowArgs) -> Outcome {
          ## Index\n{}\n",
         index.join("\n")
     );
-    Ok((text, 0))
+    Ok((text, Exit::Done))
 }
 
 fn cmd_resolve(args: &ResolveArgs) -> Outcome {
     let (mut sessions, how) = store::resolve(&args.reference, args.scope.tool, args.scope.all)?;
     if sessions.is_empty()
-        && let Some(error) = util::unreadable_folder(0)
+        && let Some(error) = files::unreadable_folder(0)
     {
         return Err(error);
     }
@@ -440,13 +434,13 @@ fn cmd_resolve(args: &ResolveArgs) -> Outcome {
         .iter_mut()
         .filter(|session| session.tool == Tool::Codex)
     {
-        let mark = util::unreadable_count();
+        let mark = files::unreadable_count();
         let located = store::codex_locate(&session.id, &session.path);
         if !located.is_empty() {
             session.path = located;
             continue;
         }
-        let blocked = util::unreadable_folder(mark);
+        let blocked = files::unreadable_folder(mark);
         if let Some(error) = blocked {
             if single {
                 return Err(error);
@@ -462,7 +456,7 @@ fn cmd_resolve(args: &ResolveArgs) -> Outcome {
     }
     let text = if args.json {
         let listed: Vec<Value> = sessions.iter().map(Session::to_json).collect();
-        util::py_json_pretty(&json!({"matched_by": how, "sessions": listed})) + "\n"
+        json::pretty(&json!({"matched_by": how, "sessions": listed})) + "\n"
     } else if sessions.is_empty() {
         format!("no session matches \"{}\"\n", args.reference)
     } else {
@@ -479,10 +473,9 @@ fn cmd_resolve(args: &ResolveArgs) -> Outcome {
         text
     };
     let code = match sessions.len() {
-        1 if !missing => 0,
-        1 => EXIT_NOT_FOUND,
-        0 => EXIT_NOT_FOUND,
-        _ => EXIT_AMBIGUOUS,
+        1 if !missing => Exit::Done,
+        0 | 1 => Exit::NotFound,
+        _ => Exit::Ambiguous,
     };
     Ok((text, code))
 }
@@ -502,8 +495,7 @@ fn cmd_list(args: &ListArgs) -> Outcome {
         sessions.retain(|session| session.in_cwd(&wanted));
     }
     if !args.since.is_empty() {
-        let since = util::local_midnight(&args.since)
-            .ok_or_else(|| ReaderError::new("--since expects YYYY-MM-DD"))?;
+        let since = time::local_midnight(&args.since).ok_or(Error::Since)?;
         sessions.retain(|session| session.updated >= since);
     }
     store::sort_newest_first(&mut sessions);
@@ -513,7 +505,7 @@ fn cmd_list(args: &ListArgs) -> Outcome {
     }
     let text = if args.json {
         let listed: Vec<Value> = sessions.iter().map(Session::to_json).collect();
-        util::py_json_pretty(&Value::Array(listed)) + "\n"
+        json::pretty(&Value::Array(listed)) + "\n"
     } else {
         let mut text = if sessions.is_empty() {
             "no sessions match\n".to_string()
@@ -528,7 +520,7 @@ fn cmd_list(args: &ListArgs) -> Outcome {
         }
         text
     };
-    Ok((text, 0))
+    Ok((text, Exit::Done))
 }
 
 /// The command line, with the command that may be left out.
@@ -539,7 +531,7 @@ fn arguments() -> Result<Vec<String>> {
     let mut argv = vec![program.to_string_lossy().into_owned()];
     for argument in given {
         let argument = argument.into_string();
-        argv.push(argument.map_err(|_| ReaderError::new("arguments must be valid UTF-8"))?);
+        argv.push(argument.map_err(|_| Error::ArgumentsNotUtf8)?);
     }
     if argv
         .get(1)
@@ -556,7 +548,7 @@ fn run() -> Outcome {
             stop.exit(); // a usage error
         }
         // --help or --version
-        std::process::exit(finish(stop.print(), 0))
+        std::process::exit(finish(stop.print(), Exit::Done) as i32)
     });
     match cli.command {
         Command::Show(args) => cmd_show(&args),
@@ -566,32 +558,32 @@ fn run() -> Outcome {
 }
 
 /// The exit code, once what was written to stdout is known to have arrived.
-fn finish(written: std::io::Result<()>, code: i32) -> i32 {
+fn finish(written: std::io::Result<()>, exit: Exit) -> Exit {
     match written.and_then(|()| std::io::stdout().flush()) {
         // A closed pipe (`| head`) is not an error worth reporting.
         Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-            util::complain("cannot write to stdout");
-            util::EXIT_ERROR
+            error::complain("cannot write to stdout");
+            Exit::Failed
         }
-        _ => code,
+        _ => exit,
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     // Past the limit set by `ulimit -f`, writing then fails like any other.
     // SAFETY: ignoring a signal installs no handler.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
-    let code = match run() {
-        Ok((text, code)) => finish(std::io::stdout().write_all(text.as_bytes()), code),
+    let exit = match run() {
+        Ok((text, exit)) => finish(std::io::stdout().write_all(text.as_bytes()), exit),
         Err(error) => {
-            util::complain(&error.message);
-            error.code
+            error::complain(&error);
+            error.exit()
         }
     };
-    std::process::exit(code);
+    exit.into()
 }
 
 #[cfg(test)]

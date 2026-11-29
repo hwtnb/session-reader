@@ -6,11 +6,11 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::error::{Error, Result};
 use crate::parse::{Detail, Ev, Kind, RESULT_EXCERPT, parse};
 use crate::store::Session;
-use crate::util::{
-    ReaderError, Result, char_len, epoch_time, local_time, one_line, py_trim, take_chars, thousands,
-};
+use crate::text::{char_len, one_line, take_chars, thousands, trim};
+use crate::time::{epoch_time, local_time};
 
 /// Turn 0 holds anything before the first user message; a new turn starts at
 /// each user message that follows assistant activity.
@@ -119,10 +119,7 @@ fn render_turn(
         match event.kind {
             Kind::Thinking => blocks.push((
                 false,
-                format!(
-                    "> [thinking] {}",
-                    py_trim(&event.text).replace('\n', "\n> ")
-                ),
+                format!("> [thinking] {}", trim(&event.text).replace('\n', "\n> ")),
             )),
             Kind::Call => {
                 let mut line = format!("- → {}: {}", event.name, event.text);
@@ -206,7 +203,7 @@ pub struct TurnRange {
 }
 
 impl std::str::FromStr for TurnRange {
-    type Err = ReaderError;
+    type Err = Error;
 
     fn from_str(spec: &str) -> Result<Self> {
         static RANGE_RE: LazyLock<Regex> =
@@ -214,9 +211,7 @@ impl std::str::FromStr for TurnRange {
         let found = RANGE_RE
             .captures(spec)
             .filter(|found| !found[1].is_empty() || !found[3].is_empty())
-            .ok_or_else(|| {
-                ReaderError::new(format!("--turns expects N, A-B, A- or -B (got \"{spec}\")"))
-            })?;
+            .ok_or_else(|| Error::Turns(spec.to_string()))?;
         // Only digits, so what does not fit is too large.
         let number =
             |digits: &str| (!digits.is_empty()).then(|| digits.parse().unwrap_or(u64::MAX));
