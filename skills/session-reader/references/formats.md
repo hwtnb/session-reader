@@ -1,9 +1,9 @@
 # Session store formats
 
-What `scripts/session_reader.py` assumes about each tool's files, and how to
-read them by hand when the script cannot run. None of these formats is
+What the `session-reader` command and `scripts/session_reader.py` assume about
+each tool's files, and how to read them by hand when neither can run. None of these formats is
 documented by its vendor; they were observed on macOS in November 2026 (Claude
-Code 2.1, Codex CLI 0.172, Antigravity 2). When the script breaks after an
+Code 2.1, Codex CLI 0.172, Antigravity 2). When either breaks after an
 update, compare the store against this file first.
 
 - [Claude Code](#claude-code)
@@ -85,12 +85,12 @@ search both directories for the thread ID.
 The client injects context as `role: "user"` messages. They start with a
 lowercase tag (`<environment_context>`, `<user_instructions>`, `<skill>`,
 `<turn_aborted>`, `<subagent_notification …>`) or with `# AGENTS.md
-instructions`; the script hides those from the dialogue view.
+instructions`; they are hidden from the dialogue view.
 
 Top-level `compacted` marks a context compaction. `event_msg` records repeat
 the same turn as UI events (`item_completed` with `UserMessage`,
 `AgentMessage`, `CommandExecution`, …). They are absent from older rollouts, so
-the script does not depend on them.
+nothing here depends on them.
 
 **Deep links**: `codex://threads/<thread-id>`.
 
@@ -109,6 +109,10 @@ long fields truncated.
 | `GENERIC` | `content`, `error` | one tool result |
 | `SYSTEM_MESSAGE` | `content` | system note |
 
+After the request, `<ADDITIONAL_METADATA>` starts with a "The current local
+time is:" line. Anything after that line is what the message's `@[Quote]`-style
+mentions and uploads refer to, so it is kept as `[attached context]`.
+
 Tool results carry no call ID. Each `PLANNER_RESPONSE` with n tool calls is
 followed by n `GENERIC` steps in the same order.
 
@@ -122,7 +126,7 @@ is not needed.
 
 ## Reading without the script
 
-Use these when Python is unavailable. `sqlite3` ships with macOS; `zstd` may
+Use these when neither the command nor Python is available. `sqlite3` ships with macOS; `zstd` may
 need installing. Open databases read-only (`mode=ro`); if that fails with
 "unable to open database file", the directory is not writable and SQLite cannot
 create its WAL side files, so use `immutable=1` instead.

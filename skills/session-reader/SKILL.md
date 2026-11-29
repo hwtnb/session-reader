@@ -18,9 +18,10 @@ description: >-
 # Session Reader
 
 Claude Code, Codex and Antigravity each keep full session transcripts on disk,
-in three different private formats. `scripts/session_reader.py` finds a session
-from whatever reference the user gave and prints it as one Markdown format, so
-you can read another agent's conversation without reverse-engineering its files.
+in three different private formats. The `session-reader` command finds a
+session from whatever reference the user gave and prints it as one Markdown
+format, so you can read another agent's conversation without
+reverse-engineering its files.
 
 ## What the user expects
 
@@ -35,10 +36,17 @@ it ended, and anything left open. Then wait.
 ## Reading a session
 
 ```bash
+session-reader "<reference>"
+```
+
+If `session-reader` is not on PATH, run the bundled script with the same
+arguments; it prints exactly the same output and needs only Python 3.9+:
+
+```bash
 python3 <this skill's directory>/scripts/session_reader.py "<reference>"
 ```
 
-Any Python 3.9+ works. The reference can be:
+The reference can be:
 
 | Form | Example |
 |---|---|
@@ -73,8 +81,8 @@ Exit code 3 means nothing matched. Search with `list` before telling the user
 it does not exist:
 
 ```bash
-python3 …/session_reader.py list --query "<part of the name>"
-python3 …/session_reader.py list --cwd <project folder name> --since 2026-11-01 --tool codex
+session-reader list --query "<part of the name>"
+session-reader list --cwd <project folder name> --since 2026-11-01 --tool codex
 ```
 
 ## How much detail
@@ -88,8 +96,8 @@ Go deeper only where the task needs the evidence itself, and narrow it to the
 turns that matter:
 
 ```bash
-python3 …/session_reader.py "<reference>" --turns 12-14 --detail tools   # + first 600 chars of each tool output
-python3 …/session_reader.py "<reference>" --turns 13 --detail full       # complete outputs, thinking, injected context
+session-reader "<reference>" --turns 12-14 --detail tools   # + first 600 chars of each tool output
+session-reader "<reference>" --turns 13 --detail full       # complete outputs, thinking, injected context
 ```
 
 `--tail N` reads the last N turns, which is usually where a handover starts.
@@ -111,13 +119,13 @@ services.
 Say which session you read (tool, name, ID) when you report, so the user can
 tell you read the one they meant.
 
-## When the script cannot run
+## When neither the command nor the script can run
 
-If `python3` is missing, or the script fails because a store's format has
-changed, read the files directly: `references/formats.md` gives each tool's
-layout and the `sqlite3`, `zstd` and file-reading steps that replace the
-script. Tell the user the script failed and how, since that means it needs
-updating.
+If there is no `session-reader` and no `python3`, or both fail because a
+store's format has changed, read the files directly: `references/formats.md`
+gives each tool's layout and the `sqlite3`, `zstd` and file-reading steps that
+replace them. Tell the user what failed and how, since that means the tool
+needs updating.
 
 If a read is refused by a sandbox, name the directory that needs access
 (`~/.claude`, `~/.codex`, `~/.gemini/antigravity`, or the Claude desktop app's
