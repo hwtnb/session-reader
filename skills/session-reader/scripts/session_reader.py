@@ -6,6 +6,9 @@ need Python 3.14+, the `zstandard` module, or the `zstd` command.
 
 The on-disk formats are private to each tool and change without notice.
 references/formats.md records what this script assumes about them.
+
+The `session-reader` binary built from this repository's src/ takes the same
+arguments and must print the same output; change both together.
 """
 from __future__ import annotations
 
@@ -128,17 +131,41 @@ def open_db(path):
     return None
 
 
+SURROGATE_ESCAPE_RE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"  # a proper pair: keep
+    r"|\\u[dD][89a-fA-F][0-9a-fA-F]{2}"  # half a pair: replace
+    r"|\\."  # any other escape, so an escaped backslash is never misread
+)
+
+
+def load_record(line):
+    """Parse one transcript line; None unless it is a JSON object.
+
+    A tool that cuts its output in the middle of an emoji leaves half a
+    surrogate pair (`\\ud83d`) behind. Python would load it as a character
+    that cannot be printed, so it becomes U+FFFD first."""
+    if isinstance(line, bytes):
+        try:
+            line = line.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if "\\ud" in line or "\\uD" in line:
+        line = SURROGATE_ESCAPE_RE.sub(lambda m: "\\ufffd" if len(m.group(0)) == 6 else m.group(0), line)
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def iter_json_lines(path):
     with open_text(path) as handle:
         for line in handle:
             line = line.strip()
             if not line:
                 continue
-            try:
-                value = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
+            value = load_record(line)
+            if value is not None:
                 yield value
 
 
@@ -246,17 +273,15 @@ def _claude_meta(path):
     for chunk in (head, tail):
         for raw in chunk.split(b"\n"):
             if b'-title"' in raw or b'"agent-name"' in raw:
-                try:
-                    record = json.loads(raw)
-                except ValueError:
+                record = load_record(raw)
+                if record is None:
                     continue
                 kind = record.get("type")
                 if kind in titles:
                     titles[kind] = record.get(keys[kind]) or titles[kind]
             elif chunk is head and (not cwd or not preview) and b'"cwd"' in raw:
-                try:
-                    record = json.loads(raw)
-                except ValueError:
+                record = load_record(raw)
+                if record is None:
                     continue
                 cwd = cwd or record.get("cwd") or ""
                 content = (record.get("message") or {}).get("content")
@@ -556,7 +581,7 @@ def resolve_one(ref, tool="", include_subagents=False):
             EXIT_NOT_FOUND,
         )
     if len(sessions) > 1:
-        sessions.sort(key=lambda s: s.updated, reverse=True)
+        sessions.sort(key=newest_first)
         raise ReaderError(
             '%d sessions match "%s" (%s). Pick one and pass its id:\n%s'
             % (len(sessions), ref, how, format_table(sessions[:30])),
@@ -569,6 +594,10 @@ def resolve_one(ref, tool="", include_subagents=False):
             raise ReaderError("Codex thread %s is indexed but its rollout file is missing" % session.id, EXIT_NOT_FOUND)
         session.path = located
     return session
+
+
+def newest_first(session):
+    return (-session.updated, session.tool, session.id)
 
 
 def format_table(sessions):
@@ -814,8 +843,15 @@ def parse_antigravity(path, detail):
         content = record.get("content") or ""
         if kind == "USER_INPUT":
             pending = []
+            text = content
             wrapped = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
-            text = wrapped.group(1) if wrapped and detail != "full" else content
+            if wrapped and detail != "full":
+                text = wrapped.group(1)
+                # The metadata block holds what @[Quote]-style mentions and uploads refer to.
+                meta = re.search(r"<ADDITIONAL_METADATA>\s*(.*?)\s*</ADDITIONAL_METADATA>", content, re.S)
+                extra = re.sub(r"\AThe current local time is:[^\n]*\n*", "", meta.group(1)).strip() if meta else ""
+                if extra:
+                    text += "\n\n[attached context]\n" + extra
             if record.get("media"):
                 text += "\n[media attached]"
             events.append(Ev("user", text, ts))
@@ -1021,7 +1057,7 @@ def cmd_show(args):
 
 def cmd_resolve(args):
     sessions, how = resolve(args.ref, args.tool, args.all)
-    sessions.sort(key=lambda s: s.updated, reverse=True)
+    sessions.sort(key=newest_first)
     for session in sessions:
         if session.tool == "codex":
             session.path = codex_locate(session.id, session.path) or session.path
@@ -1051,7 +1087,7 @@ def cmd_list(args):
         except ValueError:
             raise ReaderError("--since expects YYYY-MM-DD")
         sessions = [s for s in sessions if s.updated >= since]
-    sessions.sort(key=lambda s: s.updated, reverse=True)
+    sessions.sort(key=newest_first)
     total = len(sessions)
     sessions = sessions[: args.limit] if args.limit else sessions
     if args.json:
