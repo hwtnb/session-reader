@@ -1,26 +1,28 @@
 # session-reader
 
-Claude Code、Codex、Antigravity（Gemini）がこのマシンに保存しているセッションの生ログを、エージェントに読ませるためのスキルです。セッションID、`codex://threads/<id>` のようなディープリンク、ファイルパス、セッション名のいずれかを渡すと、対象を特定して共通のMarkdown形式で出力します。
+[日本語](README.ja.md)
 
-読み取りの実装は2つあり、引数も出力も同じです。
+A skill that lets an agent read the raw session logs that Claude Code, Codex and Antigravity (Gemini) keep on this machine. Give it a session ID, a deep link such as `codex://threads/<id>`, a file path or a session name; it finds the session and prints it in one common Markdown format.
 
-- **Rust版**（`session-reader` コマンド）：単一バイナリで、Pythonのない環境でも動きます。スキルはこちらを優先して使います。
-- **Python版**（`scripts/session_reader.py`）：Python 3.9以上、標準ライブラリのみ。コマンドがPATHにないときの代替です。zstd圧縮されたCodexのログを読むには、Python 3.14以上、`zstandard` モジュール、`zstd` コマンドのいずれかが要ります。
+There are two implementations, with the same arguments and the same output.
 
-## 構成
+- **Rust** (the `session-reader` command): a single binary that works where Python is not installed. The skill prefers it.
+- **Python** (`scripts/session_reader.py`): Python 3.9 or later, standard library only. It is the fallback when the command is not on PATH. Reading zstd-compressed Codex logs needs Python 3.14 or later, the `zstandard` module, or the `zstd` command.
+
+## Layout
 
 ```
-Cargo.toml, src/                 Rust版
+Cargo.toml, src/                 Rust implementation
 skills/session-reader/
-├── SKILL.md                     エージェント向けの手順
-├── scripts/session_reader.py    Python版
-└── references/formats.md        各ツールの保存形式と、どちらも使えないときに手で読む手順
-tests/test_session_reader.py     合成データによるテスト（両実装共通）
+├── SKILL.md                     instructions for the agent
+├── scripts/session_reader.py    Python implementation
+└── references/formats.md        each tool's storage format, and how to read it by hand when neither implementation can run
+tests/test_session_reader.py     tests on synthetic data, shared by both implementations
 ```
 
-## 導入
+## Install
 
-スキル本体はこのリポジトリに置き、各エージェントのスキル置き場からシンボリックリンクで参照します。
+The skill stays in this repository, and each agent's skill folder points to it through a symbolic link.
 
 ```bash
 ln -s "$PWD/skills/session-reader" ~/.agents/skills/session-reader
@@ -30,7 +32,7 @@ ln -s "$PWD/skills/session-reader" ~/.agents/skills/session-reader
 ln -s ../../.agents/skills/session-reader ~/.claude/skills/session-reader
 ```
 
-Rust版はビルドして、PATHの通った場所に置きます。
+Build the Rust implementation and put it somewhere on PATH.
 
 ```bash
 cargo build --release
@@ -40,38 +42,38 @@ cargo build --release
 install -m 755 target/release/session-reader ~/.local/bin/session-reader
 ```
 
-## 単体で使う
+## Use on its own
 
 ```bash
 session-reader codex://threads/<id>
 ```
 
 ```bash
-session-reader list --query "<名前の一部>"
+session-reader list --query "<part of the name>"
 ```
 
-オプションは `--help` で確認できます。Python版は `python3 skills/session-reader/scripts/session_reader.py` に同じ引数を渡します。
+`--help` lists the options. For the Python implementation, pass the same arguments to `python3 skills/session-reader/scripts/session_reader.py`.
 
-## テスト
+## Tests
 
-Python版のテストです。実データには触れず、一時ディレクトリに作った合成データだけを読みます。
+These test the Python implementation. They never touch real data; they read only synthetic data created in a temporary directory.
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-`SESSION_READER_BIN` にバイナリを指定すると、同じテストをRust版に対して実行し、あわせて両実装の出力が一致するかも検査します。
+With `SESSION_READER_BIN` set to a binary, the same tests run against the Rust implementation and also check that the two implementations print the same output.
 
 ```bash
 SESSION_READER_BIN=target/debug/session-reader python3 -m unittest discover -s tests
 ```
 
-Rust側の単体テストは `cargo test` です。
+The Rust unit tests run with `cargo test`.
 
-## 変更するとき
+## Making changes
 
-2つの実装は、同じ入力に対して標準出力・標準エラー・終了コードが一致するように保ちます。例外は `--help` の文面と、引数の誤りに対するエラー文だけです（argparseとclapの違い）。標準出力や標準エラーに書き込めない場合は、0以外で終わることだけを保証し、終了コードの値やエラー文の一致は求めません。挙動を変えるときは両方を直し、上の一致検査を通してください。
+For the same input, the two implementations must agree on standard output, standard error and the exit code. The only exceptions are the `--help` text and the error text for wrong arguments (argparse and clap differ). When standard output or standard error cannot be written, the only guarantee is a non-zero exit; the exact exit code and error text need not agree. When you change behavior, change both implementations and pass the comparison above.
 
-一致検査は「両方が同じ間違いをしている」場合を見つけられません。不具合を直すときは、元のログのどの発言・ターン・終了情報が出力に残るべきかを期待値にしたテストを先に足します。
+The comparison cannot find a mistake that both implementations make. When you fix a bug, first add a test whose expected values say which messages, turns and exit information of the original log must remain in the output.
 
-保存形式は各ツールの非公開仕様です。アプリの更新で読めなくなった場合は `references/formats.md` と実際のファイルを見比べ、形式メモも合わせて更新します。
+The storage formats are private to each tool. If an app update breaks reading, compare `references/formats.md` with the actual files, and update the format notes as well.
