@@ -1,0 +1,460 @@
+//! Claude Code: transcripts under `projects/`, and the desktop app's record
+//! of which of them it started.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+use super::{Kept, Query, Store, session_from_path};
+use crate::error::{Error, Result};
+use crate::event::{Call, Conversation, Detail, Entry, Event, ToolResult, flatten_content};
+use crate::files::{Blocked, env_or, glob, home, modified};
+use crate::json::{is_set, parse_record, str_field, text_or};
+use crate::lines::JsonLines;
+use crate::session::{Origin, Session};
+use crate::text::{dedupe, one_line, trim, trim_start};
+use crate::time;
+
+const TITLE_FILE: &str = "custom-title.json";
+const COMPACTED: &str = "context compacted here; earlier turns above remain in this transcript";
+
+static REMINDER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<system-reminder>.*?</system-reminder>\s*").unwrap());
+
+/// User messages that start like this are the harness speaking.
+const HARNESS_PREFIXES: [&str; 7] = [
+    "<task-notification",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<local-command-caveat>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<system-reminder>",
+];
+
+pub struct Claude {
+    root: PathBuf,
+    /// The desktop app's data folder.
+    desktop: PathBuf,
+}
+
+/// What a transcript says about itself.
+#[derive(Default)]
+struct Meta {
+    custom_title: Option<String>,
+    ai_title: Option<String>,
+    agent_name: Option<String>,
+    cwd: Option<String>,
+    preview: Option<String>,
+}
+
+fn non_empty(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Names and cwd from the head and tail of a transcript, without reading all
+/// of it (some are hundreds of megabytes). Title records are re-appended as
+/// the session grows, so the current one sits near the end.
+fn read_meta(path: &Path) -> std::io::Result<Meta> {
+    const HEAD: u64 = 262_144;
+    const TAIL: u64 = 1_048_576;
+    let size = fs::metadata(path)?.len();
+    let mut file = fs::File::open(path)?;
+    let mut head = Vec::new();
+    (&mut file).take(HEAD).read_to_end(&mut head)?;
+    if size > HEAD + TAIL {
+        file.seek(SeekFrom::Start(size - TAIL))?;
+    }
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+
+    let mut meta = Meta::default();
+    let record_of = |raw: &[u8]| std::str::from_utf8(raw).ok().and_then(parse_record);
+    for (is_head, chunk) in [(true, &head), (false, &tail)] {
+        for raw in chunk.split(|byte| *byte == b'\n') {
+            if contains(raw, b"-title\"") || contains(raw, b"\"agent-name\"") {
+                let Some(record) = record_of(raw) else {
+                    continue;
+                };
+                let (slot, key) = match str_field(&record, "type") {
+                    "custom-title" => (&mut meta.custom_title, "customTitle"),
+                    "ai-title" => (&mut meta.ai_title, "aiTitle"),
+                    "agent-name" => (&mut meta.agent_name, "agentName"),
+                    _ => continue,
+                };
+                if let Some(value) = non_empty(str_field(&record, key)) {
+                    *slot = Some(value);
+                }
+            } else if is_head
+                && (meta.cwd.is_none() || meta.preview.is_none())
+                && contains(raw, b"\"cwd\"")
+            {
+                let Some(record) = record_of(raw) else {
+                    continue;
+                };
+                if meta.cwd.is_none() {
+                    meta.cwd = non_empty(str_field(&record, "cwd"));
+                }
+                let content = record
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_str);
+                if let Some(content) = content
+                    && meta.preview.is_none()
+                    && str_field(&record, "type") == "user"
+                    && !is_set(record.get("isMeta"))
+                    && !content.starts_with('<')
+                {
+                    meta.preview = non_empty(&one_line(&REMINDER_RE.replace_all(content, ""), 100));
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(title_file(path))
+        && let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&text)
+        && let Some(value) = non_empty(str_field(&record, "customTitle"))
+    {
+        meta.custom_title = Some(value);
+    }
+    Ok(meta)
+}
+
+/// Where a session's title is when it is kept beside the transcript.
+fn title_file(log: &Path) -> PathBuf {
+    log.with_extension("").join(TITLE_FILE)
+}
+
+/// A desktop app session: its `local_<uuid>` id and what the app records.
+struct DesktopRecord {
+    id: String,
+    record: Value,
+}
+
+impl DesktopRecord {
+    fn text(&self, key: &str) -> Option<String> {
+        self.record
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(non_empty)
+    }
+}
+
+impl Claude {
+    pub fn from_env() -> Self {
+        Self {
+            root: env_or("CLAUDE_CONFIG_DIR", || home().join(".claude")),
+            desktop: env_or("SESSION_READER_CLAUDE_DESKTOP_DIR", || {
+                if cfg!(target_os = "macos") {
+                    home()
+                        .join("Library")
+                        .join("Application Support")
+                        .join("Claude")
+                } else if cfg!(windows) {
+                    env_or("APPDATA", home).join("Claude")
+                } else {
+                    env_or("XDG_CONFIG_HOME", || home().join(".config")).join("Claude")
+                }
+            }),
+        }
+    }
+
+    fn projects(&self) -> PathBuf {
+        self.root.join("projects")
+    }
+
+    fn logs(&self, id_prefix: &str, blocked: &mut Blocked) -> Vec<PathBuf> {
+        let name = format!("{id_prefix}*.jsonl");
+        glob(&self.projects(), &["*", &name], blocked)
+    }
+
+    fn desktop_files(&self, blocked: &mut Blocked) -> Vec<PathBuf> {
+        glob(
+            &self.desktop.join("claude-code-sessions"),
+            &["*", "*", "local_*.json"],
+            blocked,
+        )
+    }
+
+    fn desktop_records(&self, blocked: &mut Blocked) -> Vec<DesktopRecord> {
+        let mut records = Vec::new();
+        for path in self.desktop_files(blocked) {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let named_after_file = || {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            let id = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .and_then(non_empty)
+                .unwrap_or_else(named_after_file);
+            records.push(DesktopRecord { id, record });
+        }
+        records
+    }
+
+    fn sessions_with(
+        &self,
+        id_prefix: &str,
+        desktop: &[DesktopRecord],
+        blocked: &mut Blocked,
+    ) -> Vec<Session> {
+        let mut by_cli: HashMap<String, &DesktopRecord> = HashMap::new();
+        for record in desktop {
+            if let Some(cli_id) = record.text("cliSessionId") {
+                by_cli.insert(cli_id, record);
+            }
+        }
+        let mut sessions = Vec::new();
+        for path in self.logs(id_prefix, blocked) {
+            let Some(id) = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            // An unreadable file is still a session: reporting it lets the
+            // read fail with the real reason.
+            let meta = read_meta(&path).unwrap_or_default();
+            let app = by_cli.get(&id).copied();
+            let from_app = |key: &str| app.and_then(|record| record.text(key));
+            let origin = Origin::Claude {
+                desktop_id: app.map(|record| record.id.clone()),
+            };
+            let updated = modified(&path);
+            let mut session = Session::new(origin, id, Some(path));
+            session.names = dedupe(
+                [
+                    meta.custom_title,
+                    from_app("title"),
+                    meta.ai_title,
+                    meta.agent_name,
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            // The transcript starts in the folder the session began in; the
+            // app records where it is now.
+            let mut cwds = dedupe(
+                [from_app("cwd"), meta.cwd, from_app("originCwd")]
+                    .into_iter()
+                    .flatten(),
+            )
+            .into_iter();
+            session.cwd = cwds.next();
+            session.other_cwds = cwds.collect();
+            session.updated = updated;
+            session.preview = meta.preview;
+            sessions.push(session);
+        }
+        sessions
+    }
+
+    /// The session the desktop app knows as `local_<uuid>`; none when the app
+    /// has no such record.
+    pub fn by_desktop_id(&self, local_id: &str, blocked: &mut Blocked) -> Result<Vec<Session>> {
+        let desktop = self.desktop_records(blocked);
+        let Some(record) = desktop.iter().rev().find(|record| record.id == local_id) else {
+            return Ok(Vec::new());
+        };
+        let found = match record.text("cliSessionId") {
+            Some(cli_id) => self.sessions_with(&cli_id, &desktop, blocked),
+            None => Vec::new(),
+        };
+        if found.is_empty() {
+            return Err(Error::DesktopSessionWithoutLog {
+                id: local_id.to_string(),
+                title: record
+                    .text("title")
+                    .unwrap_or_else(|| "untitled".to_string()),
+                projects: self.projects(),
+            });
+        }
+        Ok(found)
+    }
+}
+
+impl Store for Claude {
+    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Vec<Session> {
+        let desktop = self.desktop_records(blocked);
+        self.sessions_with(query.id_prefix, &desktop, blocked)
+    }
+
+    fn session_at(&self, path: &Path) -> Result<Session> {
+        let mut session = session_from_path(Origin::Claude { desktop_id: None }, path);
+        let is_jsonl = |name: &std::ffi::OsStr| name.to_string_lossy().ends_with(".jsonl");
+        if path.file_name().is_some_and(is_jsonl) {
+            let meta = read_meta(path).map_err(|_| Error::Unreadable(path.to_path_buf()))?;
+            session.names = dedupe(
+                [meta.custom_title, meta.ai_title, meta.agent_name]
+                    .into_iter()
+                    .flatten(),
+            );
+            session.cwd = meta.cwd;
+            session.preview = meta.preview;
+        }
+        Ok(session)
+    }
+
+    fn read(&self, log: &Path, detail: Detail) -> Result<Conversation> {
+        // Each event with whether it came from a sidechain record.
+        let mut entries: Vec<(bool, Entry)> = Vec::new();
+        for record in JsonLines::open(log)? {
+            let record = record?;
+            let kind = str_field(&record, "type");
+            if !matches!(kind, "user" | "assistant") {
+                continue;
+            }
+            let side = is_set(record.get("isSidechain"));
+            let at = time::parse(str_field(&record, "timestamp"));
+            let mut push = |event| entries.push((side, Entry { at, event }));
+            let content = record
+                .get("message")
+                .and_then(|message| message.get("content"));
+            // A plain string is one block of text.
+            let wrapped;
+            let blocks: &[Value] = match content {
+                Some(Value::Array(items)) => items,
+                Some(Value::String(text)) => {
+                    wrapped = [json!({"type": "text", "text": text})];
+                    &wrapped
+                }
+                _ => &[],
+            };
+            let blocks = blocks.iter().filter_map(Value::as_object);
+            if kind == "assistant" {
+                blocks
+                    .filter_map(|block| said(block, detail))
+                    .for_each(push);
+            } else if is_set(record.get("isCompactSummary")) {
+                push(Event::note(COMPACTED, Detail::Dialogue));
+                if detail == Detail::Full {
+                    push(Event::note(flatten_content(content), Detail::Full));
+                }
+            } else {
+                let is_meta = is_set(record.get("isMeta"));
+                blocks
+                    .filter_map(|block| received(block, is_meta, detail))
+                    .for_each(push);
+            }
+        }
+        let main_has_conversation = entries
+            .iter()
+            .any(|(side, entry)| !side && !matches!(entry.event, Event::Note { .. }));
+        if main_has_conversation {
+            entries.retain(|(side, _)| !side);
+        }
+        // Otherwise this is a subagent transcript: its conversation is
+        // sidechain records only, so everything is kept.
+        let entries = entries.into_iter().map(|(_, entry)| entry).collect();
+        Ok(Conversation::whole(entries, log.to_path_buf()))
+    }
+
+    fn keep(&self, kept: &mut Kept) {
+        let unreported = &mut Blocked::default();
+        kept.root(&self.root);
+        kept.root(&self.desktop);
+        for log in self.logs("", unreported) {
+            // The title may be missing, but not the folder it would be in,
+            // which is the session's own.
+            kept.way_to(&self.root, &title_file(&log));
+            kept.file(&self.root, &log);
+        }
+        let subagents = ["projects", "*", "*", "subagents", "*.jsonl"];
+        for log in glob(&self.root, &subagents, unreported) {
+            kept.file(&self.root, &log);
+        }
+        for record in self.desktop_files(unreported) {
+            kept.file(&self.desktop, &record);
+        }
+    }
+}
+
+/// One block of an assistant record.
+fn said(block: &Map<String, Value>, detail: Detail) -> Option<Event> {
+    let text = |key| Some(str_field(block, key)).filter(|text| !trim(text).is_empty());
+    match str_field(block, "type") {
+        "text" => text("text").map(|text| Event::Assistant(text.to_string())),
+        "thinking" => text("thinking").map(|text| Event::thinking(text, detail)),
+        "tool_use" | "server_tool_use" => Some(Event::Call(Call::new(
+            block.get("input"),
+            text_or(block, "name", "?"),
+            str_field(block, "id"),
+            detail,
+        ))),
+        _ => None,
+    }
+}
+
+/// One block of a user record.
+fn received(block: &Map<String, Value>, is_meta: bool, detail: Detail) -> Option<Event> {
+    match str_field(block, "type") {
+        "text" => typed(str_field(block, "text"), is_meta, detail),
+        "tool_result" => Some(Event::Result(ToolResult::new(
+            &flatten_content(block.get("content")),
+            str_field(block, "tool_use_id"),
+            detail,
+        ))),
+        "image" => Some(Event::User("[image]".to_string())),
+        _ => None,
+    }
+}
+
+/// Text of a user record: what the user typed, or what the harness put there.
+fn typed(text: &str, is_meta: bool, detail: Detail) -> Option<Event> {
+    static NAME_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<command-name>(.*?)</command-name>").unwrap());
+    static ARGS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<command-args>(.*?)</command-args>").unwrap());
+    let stripped = trim_start(text);
+    if stripped.starts_with("[Request interrupted") {
+        return Some(Event::note(stripped, Detail::Dialogue));
+    }
+    if is_meta {
+        return Some(Event::note(text, Detail::Full));
+    }
+    if HARNESS_PREFIXES
+        .iter()
+        .any(|prefix| stripped.starts_with(prefix))
+    {
+        return Some(Event::note(detail.summarized(text), Detail::Tools));
+    }
+    let mut text = text.to_string();
+    if (stripped.starts_with("<command-name>") || stripped.starts_with("<command-message>"))
+        && let Some(name) = NAME_RE.captures(&text)
+    {
+        let args = ARGS_RE
+            .captures(&text)
+            .map(|found| trim(&found[1]).to_string())
+            .unwrap_or_default();
+        text = trim(&format!("{} {args}", trim(&name[1]))).to_string();
+    }
+    // Whether this is a user message must not depend on the detail level, or
+    // turn numbers would differ between levels.
+    let visible = trim(&REMINDER_RE.replace_all(&text, "")).to_string();
+    if visible.is_empty() {
+        return (!trim(&text).is_empty()).then(|| Event::note(text, Detail::Full));
+    }
+    Some(Event::User(if detail == Detail::Full {
+        text
+    } else {
+        visible
+    }))
+}

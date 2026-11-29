@@ -1,0 +1,70 @@
+//! The tools' SQLite databases, opened so that nothing is written.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+
+use crate::error::warn;
+use crate::text::url_quote;
+
+/// Open read-only. Falls back to immutable mode, which a WAL database needs
+/// when its directory is not writable (sandboxes).
+pub fn open(path: &Path, report: bool) -> Option<Connection> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut last = String::new();
+    for mode in ["mode=ro", "immutable=1"] {
+        let uri = format!("file:{}?{mode}", url_quote(&path.to_string_lossy()));
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let opened = Connection::open_with_flags(&uri, flags).and_then(|con| {
+            con.busy_timeout(Duration::from_secs(2))?;
+            con.query_row("select count(*) from sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            Ok(con)
+        });
+        match opened {
+            Ok(con) => return Some(con),
+            Err(error) => last = error.to_string(),
+        }
+    }
+    if report {
+        warn(format_args!(
+            "cannot open {} ({last}); falling back to file scan",
+            path.display()
+        ));
+    }
+    None
+}
+
+/// A column that should hold text, whatever it holds.
+pub fn text(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Real(number) => number.to_string(),
+        ValueRef::Null | ValueRef::Blob(_) => String::new(),
+    }
+}
+
+/// A column that should hold a number, whatever it holds.
+pub fn number(value: ValueRef<'_>) -> f64 {
+    match value {
+        ValueRef::Integer(number) => number as f64,
+        ValueRef::Real(number) => number,
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).parse().unwrap_or(0.0),
+        ValueRef::Null | ValueRef::Blob(_) => 0.0,
+    }
+}
+
+/// A column of seconds since 1970, in nanoseconds.
+pub fn nanos(value: ValueRef<'_>) -> i64 {
+    match value {
+        ValueRef::Integer(seconds) => seconds.saturating_mul(1_000_000_000),
+        // The cast stops at the ends of the range and takes NaN for 0.
+        other => (number(other) * 1e9) as i64,
+    }
+}

@@ -1,197 +1,23 @@
-//! Events -> turns -> Markdown, plus the per-turn line index.
+//! Events -> turns -> Markdown, plus the per-turn line index. Nothing here
+//! reads a file or can fail: a conversation that was read can be shown.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::str::FromStr;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::error::{Error, Result};
-use crate::parse::{Detail, Ev, Kind, RESULT_EXCERPT, parse};
-use crate::store::Session;
-use crate::text::{char_len, one_line, take_chars, thousands, trim};
-use crate::time::{epoch_time, local_time};
+use crate::error::Error;
+use crate::event::{Call, Conversation, Detail, Earlier, Entry, Event, ToolResult};
+use crate::session::{Origin, Session};
+use crate::store::Located;
+use crate::text::{char_len, one_line, thousands, trim};
+use crate::time;
 
-/// Turn 0 holds anything before the first user message; a new turn starts at
-/// each user message that follows assistant activity.
-fn split_turns(events: Vec<Ev>) -> Vec<Vec<Ev>> {
-    let mut turns: Vec<Vec<Ev>> = vec![Vec::new()];
-    for event in events {
-        let current = turns.last().expect("turns starts non-empty");
-        let answered = current
-            .iter()
-            .any(|earlier| !matches!(earlier.kind, Kind::User | Kind::Note));
-        if event.kind == Kind::User && (turns.len() == 1 || answered) {
-            turns.push(Vec::new());
-        }
-        turns
-            .last_mut()
-            .expect("turns starts non-empty")
-            .push(event);
-    }
-    turns
-}
-
-fn fence(text: &str, indent: &str) -> String {
-    static TICKS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("`+").unwrap());
-    let longest = TICKS_RE
-        .find_iter(text)
-        .map(|run| run.as_str().len())
-        .max()
-        .unwrap_or(0);
-    let ticks = "`".repeat(longest.saturating_add(1).max(3));
-    let body = text
-        .split('\n')
-        .map(|line| format!("{indent}{line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{indent}{ticks}\n{body}\n{indent}{ticks}")
-}
-
-/// The local time of the first event that has a readable one.
-fn first_stamp(events: &[Ev]) -> String {
-    events
-        .iter()
-        .map(|event| local_time(&event.ts))
-        .find(|stamp| !stamp.is_empty())
-        .unwrap_or_default()
-}
-
-fn render_turn(
-    number: usize,
-    events: &[Ev],
-    detail: Detail,
-    results: &HashMap<&str, &Ev>,
-    called: &HashSet<&str>,
-) -> String {
-    let level = detail.level();
-    let excerpt = |text: &str| {
-        if detail == Detail::Tools {
-            take_chars(text, RESULT_EXCERPT).to_string()
-        } else {
-            text.to_string()
-        }
-    };
-    // (is a compact call line, text); adjacent call lines join without a blank line
-    let mut blocks: Vec<(bool, String)> = Vec::new();
-    let mut role = "";
-    for event in events {
-        if event.level > level {
-            continue;
-        }
-        match event.kind {
-            Kind::Result => {
-                if called.contains(event.call_id.as_str()) || level == 0 {
-                    continue;
-                }
-                let status = event
-                    .exit_code
-                    .map(|code| format!(", exit code {code}"))
-                    .unwrap_or_default();
-                blocks.push((
-                    false,
-                    format!(
-                        "← tool result ({} chars{status})\n\n{}",
-                        thousands(event.size),
-                        fence(&excerpt(&event.text), "")
-                    ),
-                ));
-                continue;
-            }
-            Kind::Note => {
-                blocks.push((
-                    false,
-                    format!("> [note] {}", event.text.replace('\n', "\n> ")),
-                ));
-                continue;
-            }
-            _ => {}
-        }
-        let wanted = if event.kind == Kind::User {
-            "User"
-        } else {
-            "Assistant"
-        };
-        if wanted != role {
-            role = wanted;
-            blocks.push((false, format!("### {role}")));
-        }
-        match event.kind {
-            Kind::Thinking => blocks.push((
-                false,
-                format!("> [thinking] {}", trim(&event.text).replace('\n', "\n> ")),
-            )),
-            Kind::Call => {
-                let mut line = format!("- → {}: {}", event.name, event.text);
-                let result = if event.call_id.is_empty() {
-                    None
-                } else {
-                    results.get(event.call_id.as_str())
-                };
-                if level == 0 {
-                    if let Some(result) = result {
-                        let failed = match result.exit_code {
-                            Some(code) if code != 0 => format!("exit {code}, "),
-                            _ => String::new(),
-                        };
-                        line.push_str(&format!(
-                            "  ({failed}output {} chars, not shown)",
-                            thousands(result.size)
-                        ));
-                    }
-                    blocks.push((true, line));
-                    continue;
-                }
-                if !event.raw.is_empty() && one_line(&event.raw, 0) != event.text {
-                    line.push('\n');
-                    line.push_str(&fence(&event.raw, "  "));
-                }
-                if let Some(result) = result.filter(|result| result.size > 0) {
-                    let shown = excerpt(&result.text);
-                    line.push('\n');
-                    line.push_str(&fence(&shown, "  "));
-                    let shown_len = char_len(&shown);
-                    if shown_len < result.size {
-                        line.push_str(&format!(
-                            "\n  … ({} of {} chars shown)",
-                            thousands(shown_len),
-                            thousands(result.size)
-                        ));
-                    }
-                }
-                if let Some(code) = result.and_then(|result| result.exit_code) {
-                    line.push_str(&format!("\n  [exit code {code}]"));
-                }
-                blocks.push((false, line));
-            }
-            _ => blocks.push((false, event.text.trim_matches('\n').to_string())),
-        }
-    }
-    if blocks.is_empty() {
-        return String::new();
-    }
-    let stamp = first_stamp(events);
-    let mut out = if number > 0 {
-        format!("## Turn {number}")
-    } else {
-        "## Before the first user message".to_string()
-    };
-    if !stamp.is_empty() {
-        out.push_str(" — ");
-        out.push_str(&stamp);
-    }
-    let mut previous_call = false;
-    for (is_call, text) in blocks {
-        out.push_str(if is_call && previous_call {
-            "\n"
-        } else {
-            "\n\n"
-        });
-        out.push_str(&text);
-        previous_call = is_call;
-    }
-    out
-}
+/// Index entries printed from each end of a very long session.
+const INDEX_EDGE: usize = 40;
 
 /// The turns asked for with `--turns`: N, A-B, A- or -B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,10 +28,10 @@ pub struct TurnRange {
     open: bool,
 }
 
-impl std::str::FromStr for TurnRange {
+impl FromStr for TurnRange {
     type Err = Error;
 
-    fn from_str(spec: &str) -> Result<Self> {
+    fn from_str(spec: &str) -> Result<Self, Error> {
         static RANGE_RE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^(\d*)(-?)(\d*)$").unwrap());
         let found = RANGE_RE
@@ -223,8 +49,8 @@ impl std::str::FromStr for TurnRange {
     }
 }
 
-impl std::fmt::Display for TurnRange {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TurnRange {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(first) = self.first {
             write!(out, "{first}")?;
         }
@@ -252,141 +78,432 @@ impl TurnRange {
     }
 }
 
-pub struct Section {
-    pub number: usize,
-    pub text: String,
-    pub preview: String,
-    pub stamp: String,
+/// Which turns of a session to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    All,
+    Turns(TurnRange),
+    /// The last so many.
+    Tail(NonZeroUsize),
 }
 
-pub struct Document {
-    pub header: String,
-    pub sections: Vec<Section>,
-    /// Every file it was read from.
-    pub sources: Vec<PathBuf>,
-}
-
-/// Parse a session and render its header and the selected turns.
-pub fn build_document(
-    session: &Session,
-    detail: Detail,
-    range: Option<TurnRange>,
-    tail: usize,
-) -> Result<Document> {
-    let conversation = parse(session.tool, Path::new(&session.path), detail)?;
-    let turns = split_turns(conversation.events);
-    let mut results: HashMap<&str, &Ev> = HashMap::new();
-    let mut called: HashSet<&str> = HashSet::new();
-    for event in turns
-        .iter()
-        .flatten()
-        .filter(|event| !event.call_id.is_empty())
-    {
-        match event.kind {
-            Kind::Result => {
-                results.insert(&event.call_id, event);
-            }
-            Kind::Call => {
-                called.insert(&event.call_id);
-            }
-            _ => {}
+impl Selection {
+    /// `--turns` counts before `--tail`; a tail of 0 is none.
+    pub fn new(turns: Option<TurnRange>, tail: usize) -> Self {
+        match (turns, NonZeroUsize::new(tail)) {
+            (Some(range), _) => Selection::Turns(range),
+            (None, Some(tail)) => Selection::Tail(tail),
+            (None, None) => Selection::All,
         }
     }
-    let total = turns.len() - 1;
-    let (mut first, mut last) = (1, total);
-    if let Some(range) = range {
-        (first, last) = range.within(total);
-    } else if tail > 0 {
-        first = (total + 1).saturating_sub(tail).max(1);
-    }
-    let whole = range.is_none() && tail == 0;
 
-    let mut header = vec![
+    fn within(self, total: usize) -> (usize, usize) {
+        match self {
+            Selection::All => (1, total),
+            Selection::Turns(range) => range.within(total),
+            Selection::Tail(tail) => ((total + 1).saturating_sub(tail.get()).max(1), total),
+        }
+    }
+}
+
+/// Turn 0 holds anything before the first user message; a new turn starts at
+/// each user message that follows assistant activity.
+fn split_turns(entries: &[Entry]) -> Vec<&[Entry]> {
+    let mut turns = Vec::new();
+    let mut start = 0;
+    let mut answered = false;
+    for (index, entry) in entries.iter().enumerate() {
+        match entry.event {
+            Event::User(_) if turns.is_empty() || answered => {
+                turns.push(&entries[start..index]);
+                start = index;
+                answered = false;
+            }
+            Event::User(_) | Event::Note { .. } => {}
+            Event::Assistant(_) | Event::Thinking(_) | Event::Call(_) | Event::Result(_) => {
+                answered = true;
+            }
+        }
+    }
+    turns.push(&entries[start..]);
+    turns
+}
+
+fn fence(text: &str, indent: &str) -> String {
+    static TICKS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("`+").unwrap());
+    let longest = TICKS_RE
+        .find_iter(text)
+        .map(|run| run.as_str().len())
+        .max()
+        .unwrap_or(0);
+    let ticks = "`".repeat(longest.saturating_add(1).max(3));
+    let body = text
+        .split('\n')
+        .map(|line| format!("{indent}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{indent}{ticks}\n{body}\n{indent}{ticks}")
+}
+
+/// The local time of the first event that has one; empty when none has.
+fn first_stamp(entries: &[Entry]) -> String {
+    entries
+        .iter()
+        .find_map(|entry| entry.at)
+        .map(time::local)
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+}
+
+enum Block {
+    /// A tool call on one line; those that follow one another are not set
+    /// apart by a blank line.
+    CallLine(String),
+    Paragraph(String),
+}
+
+/// The tool results of a session, by the call they answer.
+struct Results<'a> {
+    by_call: HashMap<&'a str, &'a ToolResult>,
+    /// Ids of the calls there are, whose results are shown with them.
+    called: HashSet<&'a str>,
+}
+
+impl<'a> Results<'a> {
+    fn of(entries: &'a [Entry]) -> Self {
+        let mut results = Results {
+            by_call: HashMap::new(),
+            called: HashSet::new(),
+        };
+        for entry in entries {
+            match &entry.event {
+                Event::Result(result) => {
+                    if let Some(call) = &result.call {
+                        results.by_call.insert(call, result);
+                    }
+                }
+                Event::Call(call) => results.called.extend(call.id.as_deref()),
+                Event::User(_) | Event::Assistant(_) | Event::Thinking(_) | Event::Note { .. } => {}
+            }
+        }
+        results
+    }
+
+    fn answering(&self, call: &Call) -> Option<&'a ToolResult> {
+        self.by_call.get(call.id.as_deref()?).copied()
+    }
+
+    /// Whether a result is shown with its call rather than by itself.
+    fn shown_with_call(&self, result: &ToolResult) -> bool {
+        result
+            .call
+            .as_deref()
+            .is_some_and(|call| self.called.contains(call))
+    }
+}
+
+/// One turn being put together.
+struct Turn<'a> {
+    detail: Detail,
+    results: &'a Results<'a>,
+    blocks: Vec<Block>,
+    /// Who the last block was by.
+    role: Option<Role>,
+}
+
+impl Turn<'_> {
+    fn paragraph(&mut self, text: String) {
+        self.blocks.push(Block::Paragraph(text));
+    }
+
+    /// Put a heading where the speaker changes.
+    fn says(&mut self, role: Role) {
+        if self.role != Some(role) {
+            self.role = Some(role);
+            self.paragraph(format!(
+                "### {}",
+                match role {
+                    Role::User => "User",
+                    Role::Assistant => "Assistant",
+                }
+            ));
+        }
+    }
+
+    fn add(&mut self, event: &Event) {
+        if !event.shown_at(self.detail) {
+            return;
+        }
+        match event {
+            Event::Result(result) => {
+                if !self.results.shown_with_call(result) {
+                    let status = result
+                        .exit_code
+                        .map(|code| format!(", exit code {code}"))
+                        .unwrap_or_default();
+                    self.paragraph(format!(
+                        "← tool result ({} chars{status})\n\n{}",
+                        thousands(result.chars),
+                        fence(result.text.as_deref().unwrap_or(""), "")
+                    ));
+                }
+            }
+            Event::Note { text, .. } => {
+                self.paragraph(format!("> [note] {}", text.replace('\n', "\n> ")));
+            }
+            Event::User(text) => {
+                self.says(Role::User);
+                self.paragraph(text.trim_matches('\n').to_string());
+            }
+            Event::Assistant(text) => {
+                self.says(Role::Assistant);
+                self.paragraph(text.trim_matches('\n').to_string());
+            }
+            Event::Thinking(text) => {
+                self.says(Role::Assistant);
+                let text = trim(text.as_deref().unwrap_or(""));
+                self.paragraph(format!("> [thinking] {}", text.replace('\n', "\n> ")));
+            }
+            Event::Call(call) => {
+                self.says(Role::Assistant);
+                let block = self.call(call);
+                self.blocks.push(block);
+            }
+        }
+    }
+
+    fn call(&self, call: &Call) -> Block {
+        let mut line = format!("- → {}: {}", call.name, call.summary);
+        let result = self.results.answering(call);
+        if self.detail == Detail::Dialogue {
+            if let Some(result) = result {
+                let failed = match result.exit_code {
+                    Some(code) if code != 0 => format!("exit {code}, "),
+                    _ => String::new(),
+                };
+                line.push_str(&format!(
+                    "  ({failed}output {} chars, not shown)",
+                    thousands(result.chars)
+                ));
+            }
+            return Block::CallLine(line);
+        }
+        if let Some(input) = &call.input
+            && one_line(input, 0) != call.summary
+        {
+            line.push('\n');
+            line.push_str(&fence(input, "  "));
+        }
+        if let Some(result) = result.filter(|result| result.chars > 0) {
+            let shown = result.text.as_deref().unwrap_or("");
+            line.push('\n');
+            line.push_str(&fence(shown, "  "));
+            let shown_chars = char_len(shown);
+            if shown_chars < result.chars {
+                line.push_str(&format!(
+                    "\n  … ({} of {} chars shown)",
+                    thousands(shown_chars),
+                    thousands(result.chars)
+                ));
+            }
+        }
+        if let Some(code) = result.and_then(|result| result.exit_code) {
+            line.push_str(&format!("\n  [exit code {code}]"));
+        }
+        Block::Paragraph(line)
+    }
+
+    /// The turn as Markdown; `None` when nothing of it is shown.
+    fn finish(self, number: usize, stamp: &str) -> Option<String> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let mut out = if number > 0 {
+            format!("## Turn {number}")
+        } else {
+            "## Before the first user message".to_string()
+        };
+        if !stamp.is_empty() {
+            out.push_str(" — ");
+            out.push_str(stamp);
+        }
+        let mut after_call_line = false;
+        for block in self.blocks {
+            let (text, is_call_line) = match block {
+                Block::CallLine(text) => (text, true),
+                Block::Paragraph(text) => (text, false),
+            };
+            out.push_str(if is_call_line && after_call_line {
+                "\n"
+            } else {
+                "\n\n"
+            });
+            out.push_str(&text);
+            after_call_line = is_call_line;
+        }
+        Some(out)
+    }
+}
+
+/// One turn of a document.
+struct Section {
+    number: usize,
+    text: String,
+    /// Start of its user message.
+    preview: String,
+    stamp: String,
+}
+
+/// A session as Markdown: a header, and one section per turn shown.
+pub struct Document {
+    header: String,
+    sections: Vec<Section>,
+}
+
+impl Document {
+    pub fn new(
+        located: &Located,
+        conversation: &Conversation,
+        detail: Detail,
+        selection: Selection,
+    ) -> Self {
+        let turns = split_turns(&conversation.entries);
+        let results = Results::of(&conversation.entries);
+        let total = turns.len() - 1;
+        let (first, last) = selection.within(total);
+        // Everything includes what came before the first user message.
+        let (start, shown) = match selection {
+            Selection::All => (0, format!("all {total}")),
+            Selection::Turns(_) | Selection::Tail(_) => {
+                (first, format!("{first}-{last} of {total}"))
+            }
+        };
+        let mut sections = Vec::new();
+        for (number, entries) in turns.iter().enumerate().take(last + 1).skip(start) {
+            let mut turn = Turn {
+                detail,
+                results: &results,
+                blocks: Vec::new(),
+                role: None,
+            };
+            for entry in *entries {
+                turn.add(&entry.event);
+            }
+            let stamp = first_stamp(entries);
+            let Some(text) = turn.finish(number, &stamp) else {
+                continue;
+            };
+            let preview = entries
+                .iter()
+                .find_map(|entry| match &entry.event {
+                    Event::User(text) => Some(one_line(text, 70)),
+                    Event::Assistant(_)
+                    | Event::Thinking(_)
+                    | Event::Call(_)
+                    | Event::Result(_)
+                    | Event::Note { .. } => None,
+                })
+                .unwrap_or_default();
+            sections.push(Section {
+                number,
+                text,
+                preview,
+                stamp,
+            });
+        }
+        Self {
+            header: header(located, conversation, &shown, detail),
+            sections,
+        }
+    }
+
+    pub fn header(&self) -> &str {
+        &self.header
+    }
+
+    pub fn text(&self) -> String {
+        let mut parts = vec![self.header.as_str()];
+        parts.extend(self.sections.iter().map(|section| section.text.as_str()));
+        parts.join("\n\n") + "\n"
+    }
+
+    /// Where each turn is in `text`, one line per turn. Of a very long
+    /// session only both ends are listed.
+    pub fn index(&self) -> String {
+        let mut index = Vec::with_capacity(self.sections.len());
+        let mut line = self.header.matches('\n').count() + 1;
+        for section in &self.sections {
+            let start = line + 2; // one blank line between sections
+            let end = start + section.text.matches('\n').count();
+            index.push(format!(
+                "- Turn {} · L{start}-L{end} · {} chars · {} · {}",
+                section.number,
+                thousands(char_len(&section.text)),
+                section.stamp,
+                section.preview
+            ));
+            line = end;
+        }
+        if index.len() > 2 * INDEX_EDGE {
+            let hidden = index.len() - 2 * INDEX_EDGE;
+            let note = format!(
+                "- … {hidden} turns not listed; every turn starts with a `## Turn N` line in the file"
+            );
+            index.splice(INDEX_EDGE..index.len() - INDEX_EDGE, [note]);
+        }
+        index.join("\n")
+    }
+}
+
+fn header(located: &Located, conversation: &Conversation, shown: &str, detail: Detail) -> String {
+    let session: &Session = &located.session;
+    let mut lines = vec![
         format!("# {}", session.title()),
         String::new(),
-        format!("- tool: {}", session.tool.label()),
+        format!("- tool: {}", session.tool().label()),
     ];
-    let desktop = if session.tool == crate::store::Tool::Claude && !session.note.is_empty() {
-        format!(" (desktop: {})", session.note)
-    } else {
-        String::new()
-    };
-    header.push(format!("- id: {}{desktop}", session.id));
-    if session.names.len() > 1 {
-        let others: Vec<String> = session.names[1..]
-            .iter()
-            .map(|name| one_line(name, 80))
-            .collect();
-        header.push(format!("- also known as: {}", others.join(" / ")));
+    lines.push(match &session.origin {
+        Origin::Claude {
+            desktop_id: Some(desktop_id),
+        } => format!("- id: {} (desktop: {desktop_id})", session.id),
+        Origin::Claude { desktop_id: None } | Origin::Codex { .. } | Origin::Antigravity => {
+            format!("- id: {}", session.id)
+        }
+    });
+    if let [_, others @ ..] = session.names.as_slice()
+        && !others.is_empty()
+    {
+        let others: Vec<String> = others.iter().map(|name| one_line(name, 80)).collect();
+        lines.push(format!("- also known as: {}", others.join(" / ")));
     }
-    if !session.cwd.is_empty() {
-        header.push(format!("- cwd: {}", session.cwd));
-    }
-    if session.updated != 0 {
-        header.push(format!("- updated: {}", epoch_time(session.updated)));
-    }
-    header.push(format!("- source: {}", session.path));
-    header.extend(conversation.history);
-    let shown = if whole {
-        format!("all {total}")
-    } else {
-        format!("{first}-{last} of {total}")
-    };
-    let gap = if conversation.complete {
+    lines.extend(session.cwd.iter().map(|cwd| format!("- cwd: {cwd}")));
+    lines.extend(
+        session
+            .updated
+            .map(|updated| format!("- updated: {}", time::local(updated))),
+    );
+    lines.push(format!("- source: {}", located.log.display()));
+    lines.extend(conversation.earlier.iter().map(|earlier| match earlier {
+        Earlier::Continues { log, before } => {
+            format!("- continues: {} (records before {before})", log.display())
+        }
+        Earlier::Incomplete(what) => format!("- warning: earlier history is incomplete: {what}"),
+    }));
+    let gap = if conversation.is_complete() {
         ""
     } else {
         " (earlier history missing)"
     };
-    header.push(format!(
+    lines.push(format!(
         "- turns: {shown}{gap} · detail: {}",
         detail.as_str()
     ));
-
-    let mut sections = Vec::new();
-    let start = if whole { 0 } else { first };
-    for (number, turn) in turns.iter().enumerate().take(last + 1).skip(start) {
-        let text = render_turn(number, turn, detail, &results, &called);
-        if text.is_empty() {
-            continue;
-        }
-        let preview = turn
-            .iter()
-            .find(|event| event.kind == Kind::User)
-            .map(|event| one_line(&event.text, 70))
-            .unwrap_or_default();
-        sections.push(Section {
-            number,
-            text,
-            preview,
-            stamp: first_stamp(turn),
-        });
-    }
-    Ok(Document {
-        header: header.join("\n"),
-        sections,
-        sources: conversation.sources,
-    })
-}
-
-/// Join the document and record each turn's line span for the index.
-pub fn assemble(header: &str, sections: &[Section]) -> (String, Vec<String>) {
-    let mut parts = vec![header];
-    let mut index = Vec::with_capacity(sections.len());
-    let mut line = header.matches('\n').count() + 1;
-    for section in sections {
-        let start = line + 2; // one blank line between sections
-        let end = start + section.text.matches('\n').count();
-        index.push(format!(
-            "- Turn {} · L{start}-L{end} · {} chars · {} · {}",
-            section.number,
-            thousands(char_len(&section.text)),
-            section.stamp,
-            section.preview
-        ));
-        parts.push(&section.text);
-        line = end;
-    }
-    (parts.join("\n\n") + "\n", index)
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -403,11 +520,36 @@ mod tests {
         assert_eq!(within("8-20").unwrap(), (8, 10));
         assert_eq!(within("0").unwrap(), (1, 0));
         assert_eq!(within("99999999999999999999999").unwrap().1, 10);
-        assert!(within("-").is_err());
+        assert!(matches!(within("-"), Err(Error::Turns(spec)) if spec == "-"));
         assert!(within("a-b").is_err());
         for (spec, text) in [("03-005", "3-5"), ("3-", "3-"), ("-5", "-5"), ("7", "7")] {
             assert_eq!(spec.parse::<TurnRange>().unwrap().to_string(), text);
         }
+    }
+
+    #[test]
+    fn the_selection_is_turns_before_tail() {
+        let range = "2-3".parse::<TurnRange>().unwrap();
+        assert_eq!(Selection::new(Some(range), 4), Selection::Turns(range));
+        assert_eq!(Selection::new(None, 0), Selection::All);
+        assert_eq!(Selection::new(None, 4).within(10), (7, 10));
+        assert_eq!(Selection::new(None, 40).within(10), (1, 10));
+        assert_eq!(Selection::All.within(0), (1, 0));
+    }
+
+    #[test]
+    fn a_turn_starts_at_a_user_message_that_follows_an_answer() {
+        let entry = |event| Entry { at: None, event };
+        let user = || entry(Event::User("q".to_string()));
+        let answer = || entry(Event::Assistant("a".to_string()));
+        let note = || entry(Event::note("n", Detail::Dialogue));
+        let sizes = |entries: &[Entry]| -> Vec<usize> {
+            split_turns(entries).iter().map(|turn| turn.len()).collect()
+        };
+        assert_eq!(sizes(&[]), [0]);
+        assert_eq!(sizes(&[note(), user(), answer(), user()]), [1, 2, 1]);
+        // Two messages in a row are one turn, and a note is not an answer.
+        assert_eq!(sizes(&[user(), user(), note(), user(), answer()]), [0, 5]);
     }
 
     #[test]

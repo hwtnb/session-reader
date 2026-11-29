@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::store::{Session, format_table};
+use crate::session::{Row, Session, table};
+use crate::store::MatchedBy;
 
 /// How the command ends. `SKILL.md` tells agents what each code means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub enum Error {
     /// The sessions a reference matched, newest first.
     Ambiguous {
         reference: String,
-        by: &'static str,
+        by: MatchedBy,
         sessions: Vec<Session>,
     },
     DesktopSessionWithoutLog {
@@ -101,7 +102,7 @@ impl fmt::Display for Error {
                 out,
                 "{} sessions match \"{reference}\" ({by}). Pick one and pass its id:\n{}",
                 sessions.len(),
-                format_table(&sessions[..sessions.len().min(LISTED)])
+                table(sessions.iter().take(LISTED).map(Row::listed))
             ),
             Error::DesktopSessionWithoutLog {
                 id,

@@ -6,16 +6,16 @@
 //! that when `SESSION_READER_BIN` points at this binary.
 
 mod error;
+mod event;
 mod files;
 mod json;
 mod lines;
-mod parse;
 mod render;
+mod session;
 mod store;
 mod text;
 mod time;
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,15 +25,14 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use error::{Error, Exit, Result};
-use files::{FileId, file_id};
-use parse::Detail;
-use render::TurnRange;
-use store::{Session, Tool};
+use event::Detail;
+use files::FileId;
+use render::{Document, Selection, TurnRange};
+use session::{Row, Tool, sort_newest_first, table};
+use store::{Kept, Located, Lookup, Matches, Stores};
 use text::{char_len, norm, thousands};
 
 const INLINE_LIMIT: usize = 20000;
-/// Index entries printed from each end of a very long session.
-const INDEX_EDGE: usize = 40;
 const COMMANDS: [&str; 8] = [
     "show",
     "resolve",
@@ -143,11 +142,12 @@ fn absolute(path: &Path) -> PathBuf {
 /// no id. The content hash keeps an earlier copy, and the index printed for
 /// it, intact when a session that is still growing is read again.
 fn default_output_path(
-    session: &Session,
-    args: &ShowArgs,
-    turns: Option<TurnRange>,
+    located: &Located,
+    detail: Detail,
+    selection: Selection,
     document: &str,
 ) -> PathBuf {
+    let session = &located.session;
     let safe_id: String = session
         .id
         .chars()
@@ -160,20 +160,17 @@ fn default_output_path(
         })
         .take(80)
         .collect();
-    let suffix = if let Some(turns) = turns {
-        format!("-turns{turns}")
-    } else if args.tail > 0 {
-        format!("-tail{}", args.tail)
-    } else {
-        String::new()
+    let suffix = match selection {
+        Selection::All => String::new(),
+        Selection::Turns(turns) => format!("-turns{turns}"),
+        Selection::Tail(tail) => format!("-tail{tail}"),
     };
-    let source = files::canonicalize(Path::new(&session.path))
-        .map_or_else(|_| session.path.clone(), |path| files::display(&path));
+    let source = files::canonicalize(&located.log).unwrap_or_else(|_| located.log.clone());
     std::env::temp_dir().join("session-reader").join(format!(
         "{}-{safe_id}-{}-{}{suffix}-{}.md",
-        session.tool.as_str(),
-        text::fnv1a(&source),
-        args.detail.as_str(),
+        session.tool().as_str(),
+        text::fnv1a(&source.to_string_lossy()),
+        detail.as_str(),
         text::fnv1a(document)
     ))
 }
@@ -321,11 +318,11 @@ fn create_draft(folder: &Path) -> std::io::Result<(fs::File, PathBuf)> {
     }
 }
 
-/// Whether a path, or a folder on the way to it, is one of `places`.
-fn leads_through(path: &Path, places: &HashSet<FileId>) -> bool {
+/// Whether a path, or a folder on the way to it, is kept by a tool.
+fn leads_through(path: &Path, kept: &Kept) -> bool {
     let mut path = path.to_path_buf();
     loop {
-        if file_id(&path).is_some_and(|found| places.contains(&found)) {
+        if kept.holds(&path) {
             return true;
         }
         if path.ends_with("..") {
@@ -340,152 +337,123 @@ fn leads_through(path: &Path, places: &HashSet<FileId>) -> bool {
     }
 }
 
-/// Whether a file is inside a folder one of the tools keeps its data in, by
-/// the path it was given as or with the links followed.
-fn in_stores(out: &Path, place: &Path) -> bool {
-    let places = store::places();
-    leads_through(&absolute(out), &places) || leads_through(place, &places)
-}
-
 /// Refuse to replace what cannot be made again: a transcript being read, or
-/// anything else the tools keep. `place` is the destination of `out`.
-fn check_out(out: &Path, place: &Path, sources: &[PathBuf]) -> Result<()> {
-    let existing = file_id(place);
+/// anything else the tools keep. `place` is the destination of `out`, which
+/// is checked by the path it was given as and with the links followed.
+fn check_out(out: &Path, place: &Path, sources: &[PathBuf], stores: &Stores) -> Result<()> {
+    let existing = FileId::of(place);
     if let Some(source) = sources
         .iter()
-        .find(|source| existing.is_some() && file_id(source) == existing)
+        .find(|source| existing.is_some() && FileId::of(source) == existing)
     {
         return Err(Error::OutIsSource(source.clone()));
     }
-    if place.exists() && !place.is_dir() && in_stores(out, place) {
-        return Err(Error::OutInStores(out.to_path_buf()));
+    if place.exists() && !place.is_dir() {
+        let kept = stores.kept();
+        if leads_through(&absolute(out), &kept) || leads_through(place, &kept) {
+            return Err(Error::OutInStores(out.to_path_buf()));
+        }
     }
     Ok(())
 }
 
-fn cmd_show(args: &ShowArgs) -> Outcome {
+fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
     let turns = match args.turns.as_str() {
         "" => None,
         spec => Some(spec.parse::<TurnRange>()?),
     };
-    let session = store::resolve_one(&args.reference, args.scope.tool, args.scope.all)?;
-    let render::Document {
-        header,
-        sections,
-        sources,
-    } = render::build_document(&session, args.detail, turns, args.tail)?;
-    let (document, mut index) = render::assemble(&header, &sections);
-    let length = char_len(&document);
+    let selection = Selection::new(turns, args.tail);
+    let located = stores.resolve_one(&args.reference, args.scope.tool, args.scope.all)?;
+    let conversation = stores.read(&located, args.detail)?;
+    let document = Document::new(&located, &conversation, args.detail, selection);
+    let text = document.text();
+    let length = char_len(&text);
     if args.out.is_empty() && (args.stdout || length <= args.inline_limit) {
-        return Ok((document, Exit::Done));
+        return Ok((text, Exit::Done));
     }
 
     let out = if args.out.is_empty() {
-        default_output_path(&session, args, turns, &document)
+        default_output_path(&located, args.detail, selection, &text)
     } else {
         PathBuf::from(&args.out)
     };
     let cannot_write = |_| Error::CannotWrite(out.clone());
     let place = destination(&out).map_err(cannot_write)?;
     if !args.out.is_empty() {
-        check_out(&out, &place, &sources)?;
+        check_out(&out, &place, &conversation.sources, stores)?;
     }
     // The default name carries a content hash: a file already there is this
     // document, perhaps being read, and stays as it is.
-    let reusable = args.out.is_empty()
-        && fs::read(&place).is_ok_and(|existing| existing == document.as_bytes());
+    let reusable =
+        args.out.is_empty() && fs::read(&place).is_ok_and(|existing| existing == text.as_bytes());
     if !reusable {
-        write_private(&place, &document, args.out.is_empty()).map_err(cannot_write)?;
+        write_private(&place, &text, args.out.is_empty()).map_err(cannot_write)?;
     }
-    let location = format!(
-        "Full transcript ({} chars, {} lines) written to:\n{}",
-        thousands(length),
-        document.matches('\n').count(),
-        absolute(&out).display()
-    );
-    if index.len() > 2 * INDEX_EDGE {
-        let hidden = index.len() - 2 * INDEX_EDGE;
-        let note = format!(
-            "- … {hidden} turns not listed; every turn starts with a `## Turn N` line in the file"
-        );
-        index.splice(INDEX_EDGE..index.len() - INDEX_EDGE, [note]);
-    }
-    let text = format!(
-        "{header}\n\n{location}\n\n\
+    let report = format!(
+        "{}\n\nFull transcript ({} chars, {} lines) written to:\n{}\n\n\
          Read the file by line range using the index below, or re-run with --turns A-B / --tail N\n\
          to print a slice here. --detail tools|full adds tool output.\n\n\
          ## Index\n{}\n",
-        index.join("\n")
+        document.header(),
+        thousands(length),
+        text.matches('\n').count(),
+        absolute(&out).display(),
+        document.index()
     );
-    Ok((text, Exit::Done))
+    Ok((report, Exit::Done))
 }
 
-fn cmd_resolve(args: &ResolveArgs) -> Outcome {
-    let (mut sessions, how) = store::resolve(&args.reference, args.scope.tool, args.scope.all)?;
-    if sessions.is_empty()
-        && let Some(error) = files::unreadable_folder(0)
-    {
-        return Err(error);
+fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
+    let Matches { mut sessions, by } =
+        stores.resolve(&args.reference, args.scope.tool, args.scope.all)?;
+    sort_newest_first(&mut sessions);
+    let mut logs: Vec<Lookup<PathBuf>> = sessions
+        .iter()
+        .map(|session| stores.locate(session))
+        .collect();
+    // Of several candidates, one that could not be looked for is listed as
+    // the store describes it.
+    if let [Lookup::Blocked(folder)] = logs.as_mut_slice() {
+        return Err(Error::Unreadable(std::mem::take(folder)));
     }
-    store::sort_newest_first(&mut sessions);
-    let single = sessions.len() == 1;
-    let mut missing = false;
-    for session in sessions
-        .iter_mut()
-        .filter(|session| session.tool == Tool::Codex)
-    {
-        let mark = files::unreadable_count();
-        let located = store::codex_locate(&session.id, &session.path);
-        if !located.is_empty() {
-            session.path = located;
-            continue;
-        }
-        let blocked = files::unreadable_folder(mark);
-        if let Some(error) = blocked {
-            if single {
-                return Err(error);
-            }
-            continue;
-        }
-        missing = true;
-        session.path.clear();
-        if !session.note.is_empty() {
-            session.note.push_str(", ");
-        }
-        session.note.push_str("missing");
-    }
+    let rows: Vec<Row> = sessions
+        .iter()
+        .zip(&logs)
+        .map(|(session, log)| match log {
+            Lookup::Found(log) => Row::found(session, log),
+            Lookup::Blocked(_) => Row::listed(session),
+            Lookup::Missing => Row::missing(session),
+        })
+        .collect();
+    let missing = logs.iter().any(|log| matches!(log, Lookup::Missing));
     let text = if args.json {
-        let listed: Vec<Value> = sessions.iter().map(Session::to_json).collect();
-        json::pretty(&json!({"matched_by": how, "sessions": listed})) + "\n"
-    } else if sessions.is_empty() {
+        let listed: Vec<Value> = rows.iter().map(|row| row.to_json()).collect();
+        json::pretty(&json!({"matched_by": by.to_string(), "sessions": listed})) + "\n"
+    } else if rows.is_empty() {
         format!("no session matches \"{}\"\n", args.reference)
     } else {
         let mut text = format!(
-            "matched by {how}: {}\n{}\n",
-            sessions.len(),
-            store::format_table(&sessions)
+            "matched by {by}: {}\n{}\n",
+            rows.len(),
+            table(rows.iter().copied())
         );
-        if let [only] = sessions.as_slice()
-            && !missing
+        if let [only] = rows.as_slice()
+            && let Some(log) = only.log()
         {
-            text.push_str(&format!("path: {}\n", only.path));
+            text.push_str(&format!("path: {}\n", log.display()));
         }
         text
     };
-    let code = match sessions.len() {
+    let exit = match rows.len() {
         1 if !missing => Exit::Done,
         0 | 1 => Exit::NotFound,
         _ => Exit::Ambiguous,
     };
-    Ok((text, code))
+    Ok((text, exit))
 }
 
-fn cmd_list(args: &ListArgs) -> Outcome {
-    let tools: Vec<Tool> = args
-        .scope
-        .tool
-        .map_or_else(|| Tool::ALL.to_vec(), |tool| vec![tool]);
-    let mut sessions = store::all_sessions(&tools, "", args.scope.all);
+fn cmd_list(args: &ListArgs, stores: &Stores) -> Outcome {
+    let mut sessions = stores.list(args.scope.tool, args.scope.all);
     if !args.query.is_empty() {
         let wanted = norm(&args.query);
         sessions.retain(|session| session.matches(&wanted, false));
@@ -496,21 +464,21 @@ fn cmd_list(args: &ListArgs) -> Outcome {
     }
     if !args.since.is_empty() {
         let since = time::local_midnight(&args.since).ok_or(Error::Since)?;
-        sessions.retain(|session| session.updated >= since);
+        sessions.retain(|session| session.updated_or_epoch() >= since);
     }
-    store::sort_newest_first(&mut sessions);
+    sort_newest_first(&mut sessions);
     let total = sessions.len();
     if args.limit > 0 {
         sessions.truncate(args.limit);
     }
+    let rows = sessions.iter().map(Row::listed);
     let text = if args.json {
-        let listed: Vec<Value> = sessions.iter().map(Session::to_json).collect();
-        json::pretty(&Value::Array(listed)) + "\n"
+        json::pretty(&Value::Array(rows.map(Row::to_json).collect())) + "\n"
     } else {
         let mut text = if sessions.is_empty() {
             "no sessions match\n".to_string()
         } else {
-            store::format_table(&sessions) + "\n"
+            table(rows) + "\n"
         };
         if total > sessions.len() {
             text.push_str(&format!(
@@ -550,10 +518,11 @@ fn run() -> Outcome {
         // --help or --version
         std::process::exit(finish(stop.print(), Exit::Done) as i32)
     });
+    let stores = Stores::from_env();
     match cli.command {
-        Command::Show(args) => cmd_show(&args),
-        Command::Resolve(args) => cmd_resolve(&args),
-        Command::List(args) => cmd_list(&args),
+        Command::Show(args) => cmd_show(&args, &stores),
+        Command::Resolve(args) => cmd_resolve(&args, &stores),
+        Command::List(args) => cmd_list(&args, &stores),
     }
 }
 

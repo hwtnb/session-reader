@@ -1,0 +1,736 @@
+//! Codex: an SQLite index of threads, and one or more rollout files each.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use rusqlite::Connection;
+use serde_json::{Map, Value};
+
+use super::{Kept, Lookup, Query, Store, UUID_FULL_RE, UUID_RE, session_from_path, sqlite};
+use crate::error::{Error, Result, warn};
+use crate::event::{
+    Call, Conversation, Detail, Earlier, Entry, Event, ToolResult, flatten_content,
+};
+use crate::files::{Blocked, env_or, glob, home, is_file, modified};
+use crate::json::{self, as_text, is_set, str_field, text_or};
+use crate::lines::JsonLines;
+use crate::session::{Origin, Session};
+use crate::text::{dedupe, is_space, one_line, trim, trim_start};
+use crate::time;
+
+const COMPACTED: &str = "context compacted here; earlier turns above remain in this transcript";
+
+/// Context the client injects as role=user messages. Only the tags seen in
+/// real rollouts are listed, because a user may well start a message with a
+/// tag of their own.
+const INJECTED_TAGS: [&str; 7] = [
+    "environment_context",
+    "user_instructions",
+    "skill",
+    "recommended_plugins",
+    "codex_internal_context",
+    "external_codex_apps_open_page",
+    "in-app-browser-context",
+];
+/// Injected too, but worth a line from tools detail.
+const NOTABLE_TAGS: [&str; 3] = ["turn_aborted", "subagent_notification", "heartbeat"];
+const INJECTED_HEADING: &str = "# AGENTS.md instructions";
+const CALL_TYPES: [&str; 5] = [
+    "function_call",
+    "custom_tool_call",
+    "local_shell_call",
+    "web_search_call",
+    "tool_search_call",
+];
+
+/// Id of a conversation, as rollout files are named after it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ThreadId(String);
+
+/// Id of one rollout file. A thread has several once it has been edited.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LogId(String);
+
+impl LogId {
+    fn parse(text: &str) -> Option<Self> {
+        UUID_FULL_RE
+            .is_match(text)
+            .then(|| Self(text.to_lowercase()))
+    }
+}
+
+/// The ids in a rollout's name. A thread's first log is named after the
+/// thread; a log that continues or replaces it is `<thread id>_<log id>`.
+fn log_ids(path: &Path) -> Option<(ThreadId, LogId)> {
+    let name = path.file_name()?.to_string_lossy();
+    let mut ids = UUID_RE
+        .find_iter(&name)
+        .map(|id| id.as_str().to_lowercase());
+    let thread = ids.next()?;
+    let log = ids.last().unwrap_or_else(|| thread.clone());
+    Some((ThreadId(thread), LogId(log)))
+}
+
+struct Rollout {
+    thread: ThreadId,
+    log: LogId,
+    path: PathBuf,
+}
+
+/// The names a recorded log may have now: the index keeps the original
+/// .jsonl path even after the file has been compressed to .jsonl.zst.
+fn forms(recorded: &Path) -> Vec<PathBuf> {
+    let mut compressed = recorded.as_os_str().to_owned();
+    compressed.push(".zst");
+    let mut forms = vec![recorded.to_path_buf(), PathBuf::from(compressed)];
+    if recorded.to_string_lossy().ends_with(".zst") {
+        forms.push(recorded.with_extension(""));
+    }
+    forms
+}
+
+/// True when text starts with `<name>` or `<name ...>` for one of the names;
+/// `<name-more>` is a different tag.
+fn opens_with_tag(text: &str, names: &[&str]) -> bool {
+    let Some(text) = trim_start(text).strip_prefix('<') else {
+        return false;
+    };
+    names.iter().any(|name| {
+        text.strip_prefix(name)
+            .and_then(|after| after.chars().next())
+            .is_some_and(|after| after == '>' || is_space(after))
+    })
+}
+
+/// (text, exit code) of a tool output in any of its recorded shapes.
+fn output(output: Option<&Value>) -> (String, Option<i64>) {
+    let text = match output {
+        Some(Value::Array(_)) => flatten_content(output),
+        Some(value @ Value::Object(_)) => json::compact(value),
+        Some(Value::String(text)) => {
+            if text.starts_with('{')
+                && let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(text)
+                && let Some(inner) = parsed.get("output").and_then(Value::as_str)
+            {
+                let code = parsed
+                    .get("metadata")
+                    .and_then(|metadata| metadata.get("exit_code"))
+                    .and_then(Value::as_i64);
+                return (inner.to_string(), code);
+            }
+            text.clone()
+        }
+        Some(Value::Null) | None => String::new(),
+        Some(other @ (Value::Bool(_) | Value::Number(_))) => as_text(other),
+    };
+    (text, None)
+}
+
+fn first_set<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|key| map.get(*key).filter(|value| is_set(Some(value))))
+}
+
+/// One rollout file. Ordinals number a conversation's records across the
+/// logs that hold it, so a log that continues another starts where it left.
+struct Log {
+    entries: Vec<Entry>,
+    base: Base,
+    first_ordinal: Option<u64>,
+    next_ordinal: u64,
+}
+
+/// What a log says it continues.
+enum Base {
+    None,
+    /// That log, up to the first ordinal not shared with it.
+    Log(LogId, u64),
+    /// One, but not in a form known here.
+    Unknown,
+}
+
+impl Log {
+    /// Records of one rollout, or only those before the given ordinal.
+    fn read(path: &Path, detail: Detail, before: Option<u64>) -> Result<Self> {
+        let mut log = Log {
+            entries: Vec::new(),
+            base: Base::None,
+            first_ordinal: None,
+            next_ordinal: 0,
+        };
+        let mut seen_meta = false;
+        for record in JsonLines::open(path)? {
+            let record = record?;
+            if let Some(ordinal) = record.get("ordinal").and_then(Value::as_u64) {
+                log.next_ordinal = ordinal.saturating_add(1);
+                log.first_ordinal.get_or_insert(ordinal);
+            }
+            let kind = str_field(&record, "type");
+            if !seen_meta && kind == "session_meta" {
+                seen_meta = true;
+                let shared = record
+                    .get("payload")
+                    .and_then(|payload| payload.get("history_base"));
+                let known = shared.and_then(|shared| {
+                    let log = LogId::parse(shared.get("thread_id")?.as_str()?)?;
+                    Some(Base::Log(
+                        log,
+                        shared.get("end_ordinal_exclusive")?.as_u64()?,
+                    ))
+                });
+                log.base = match (known, shared) {
+                    (Some(base), _) => base,
+                    (None, Some(shared)) if !shared.is_null() => Base::Unknown,
+                    (None, _) => Base::None,
+                };
+            }
+            if before.is_some_and(|before| log.next_ordinal > before) {
+                break;
+            }
+            let at = time::parse(str_field(&record, "timestamp"));
+            let payload = record.get("payload");
+            log.entries.extend(
+                events(kind, payload, detail)
+                    .into_iter()
+                    .map(|event| Entry { at, event }),
+            );
+        }
+        Ok(log)
+    }
+
+    /// What is wrong with where the log starts. Every log numbers its records
+    /// on from the end of the one it continues, or from 0.
+    fn start_gap(&self, path: &Path, before: u64) -> Option<String> {
+        let expected = match self.base {
+            Base::Unknown => {
+                return Some(format!(
+                    "{} has a history_base this version cannot read",
+                    path.display()
+                ));
+            }
+            Base::Log(_, end) => end,
+            Base::None => 0,
+        };
+        let first = self.first_ordinal?;
+        // As it should be, or after the part that is used.
+        if first == expected || first.min(expected) >= before {
+            return None;
+        }
+        Some(format!(
+            "{} starts at record {first}, not {expected}",
+            path.display()
+        ))
+    }
+}
+
+/// The events of one record.
+fn events(kind: &str, payload: Option<&Value>, detail: Detail) -> Vec<Event> {
+    let empty = Map::new();
+    let fields = payload.and_then(Value::as_object).unwrap_or(&empty);
+    let ptype = str_field(fields, "type");
+    let mut events = Vec::new();
+    if kind == "compacted" {
+        events.push(Event::note(COMPACTED, Detail::Dialogue));
+    } else if kind == "event_msg" && ptype == "turn_aborted" {
+        let reason = text_or(fields, "reason", "interrupted");
+        events.push(Event::note(
+            format!("turn aborted ({reason})"),
+            Detail::Dialogue,
+        ));
+    }
+    if kind != "response_item" {
+        return events;
+    }
+    let non_blank = |text: String| Some(text).filter(|text| !trim(text).is_empty());
+    events.extend(match ptype {
+        "message" => non_blank(flatten_content(fields.get("content")))
+            .and_then(|text| message(fields, text, detail)),
+        "agent_message" => {
+            let mut text = flatten_content(fields.get("content"));
+            if text.is_empty() {
+                text = first_set(fields, &["message", "text"])
+                    .map(as_text)
+                    .unwrap_or_default();
+            }
+            non_blank(text).map(|text| {
+                Event::note(
+                    format!("agent message: {}", detail.summarized(&text)),
+                    Detail::Tools,
+                )
+            })
+        }
+        "reasoning" => {
+            let mut text = flatten_content(fields.get("summary"));
+            if text.is_empty() {
+                text = flatten_content(fields.get("content"));
+            }
+            non_blank(text).map(|text| Event::thinking(&text, detail))
+        }
+        _ if CALL_TYPES.contains(&ptype) => {
+            let (name, input) = match ptype {
+                "function_call" => (text_or(fields, "name", "?"), fields.get("arguments")),
+                "custom_tool_call" => (text_or(fields, "name", "?"), fields.get("input")),
+                "local_shell_call" => ("shell".to_string(), fields.get("action")),
+                other => (
+                    other.strip_suffix("_call").unwrap_or(other).to_string(),
+                    first_set(fields, &["action", "arguments"]).or(payload),
+                ),
+            };
+            let id = str_field(fields, "call_id");
+            Some(Event::Call(Call::new(input, name, id, detail)))
+        }
+        _ if ptype.ends_with("_output") => {
+            let (text, exit_code) = output(fields.get("output"));
+            let mut result = ToolResult::new(&text, str_field(fields, "call_id"), detail);
+            result.exit_code = exit_code;
+            Some(Event::Result(result))
+        }
+        _ => None,
+    });
+    events
+}
+
+/// A message by its role: only what the user typed is a user message.
+fn message(fields: &Map<String, Value>, text: String, detail: Detail) -> Option<Event> {
+    let role = text_or(fields, "role", "?");
+    match role.as_str() {
+        "assistant" => Some(Event::Assistant(text)),
+        "user" => {
+            let notable = opens_with_tag(&text, &NOTABLE_TAGS);
+            let injected = opens_with_tag(&text, &INJECTED_TAGS)
+                || trim_start(&text).starts_with(INJECTED_HEADING);
+            Some(if notable {
+                Event::note(detail.summarized(&text), Detail::Tools)
+            } else if injected {
+                Event::note(detail.summarized(&text), Detail::Full)
+            } else {
+                Event::User(text)
+            })
+        }
+        _ => {
+            (detail == Detail::Full).then(|| Event::note(format!("[{role}] {text}"), Detail::Full))
+        }
+    }
+}
+
+pub struct Codex {
+    root: PathBuf,
+}
+
+impl Codex {
+    pub fn from_env() -> Self {
+        Self {
+            root: env_or("CODEX_HOME", || home().join(".codex")),
+        }
+    }
+
+    fn indexes(&self, blocked: &mut Blocked) -> Vec<PathBuf> {
+        glob(&self.root, &["state_*.sqlite"], blocked)
+    }
+
+    /// The fallback for thread names.
+    fn names_file(&self) -> PathBuf {
+        self.root.join("session_index.jsonl")
+    }
+
+    /// The index with the highest version.
+    fn index(&self, report: bool, blocked: &mut Blocked) -> Option<Connection> {
+        static NAME_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"state_(\d+)\.sqlite$").unwrap());
+        self.indexes(blocked)
+            .into_iter()
+            .filter_map(|path| {
+                let version = NAME_RE.captures(&path.to_string_lossy())?[1]
+                    .parse::<u64>()
+                    .ok()?;
+                Some((version, path))
+            })
+            .max_by_key(|(version, _)| *version)
+            .and_then(|(_, path)| sqlite::open(&path, report))
+    }
+
+    /// Where rollouts are, with the pattern that finds `name` there.
+    fn rollout_folders<'a>(&self, name: &'a str) -> [(PathBuf, Vec<&'a str>); 2] {
+        [
+            (self.root.join("sessions"), vec!["*", "*", "*", name]),
+            (self.root.join("archived_sessions"), vec![name]),
+        ]
+    }
+
+    /// Rollout files whose name matches, in name order (which starts with
+    /// the time), so a thread's newest log comes last. Of one log's two
+    /// forms, the uncompressed is complete even while the other is being
+    /// written.
+    fn rollouts(&self, name: &str, blocked: &mut Blocked) -> Vec<Rollout> {
+        let mut found: BTreeMap<String, Rollout> = BTreeMap::new();
+        for (base, segments) in self.rollout_folders(name) {
+            for path in glob(&base, &segments, blocked) {
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let stem = file_name.strip_suffix(".zst").unwrap_or(&file_name);
+                let Some((thread, log)) = log_ids(&path).filter(|_| stem.ends_with(".jsonl"))
+                else {
+                    continue;
+                };
+                let rank = |path: &Path| {
+                    let text = path.to_string_lossy().into_owned();
+                    (text.ends_with(".zst"), text)
+                };
+                if found
+                    .get(stem)
+                    .is_none_or(|known| rank(&path) < rank(&known.path))
+                {
+                    found.insert(stem.to_string(), Rollout { thread, log, path });
+                }
+            }
+        }
+        found.into_values().collect()
+    }
+
+    /// Path of the log with this id (of this thread), wherever it is now.
+    fn find_log(
+        &self,
+        id: &LogId,
+        thread: Option<&ThreadId>,
+        blocked: &mut Blocked,
+    ) -> Option<PathBuf> {
+        self.rollouts(&format!("rollout-*{}.jsonl*", id.0), blocked)
+            .into_iter()
+            .find(|rollout| {
+                rollout.log == *id && thread.is_none_or(|thread| rollout.thread == *thread)
+            })
+            .map(|rollout| rollout.path)
+    }
+
+    /// Thread names from the file Codex keeps beside the index.
+    fn names(&self) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        let file = self.names_file();
+        if file.is_file()
+            && let Ok(records) = JsonLines::open(&file)
+        {
+            // Names are optional, so an unreadable file is not an error.
+            for record in records.map_while(Result::ok) {
+                let (id, name) = (str_field(&record, "id"), str_field(&record, "thread_name"));
+                if !id.is_empty() && !name.is_empty() {
+                    names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    /// Threads as the rollout files alone tell of them.
+    fn threads_in_files(&self, id_prefix: &str, blocked: &mut Blocked) -> Vec<Session> {
+        let names = self.names();
+        let wanted = id_prefix.to_lowercase();
+        let mut newest: BTreeMap<ThreadId, PathBuf> = BTreeMap::new();
+        for rollout in self.rollouts(&format!("rollout-*-{id_prefix}*"), blocked) {
+            if rollout.thread.0.starts_with(&wanted) {
+                newest.insert(rollout.thread, rollout.path);
+            }
+        }
+        newest
+            .into_iter()
+            .map(|(ThreadId(id), path)| {
+                let origin = Origin::Codex {
+                    archived: false,
+                    subagent: false,
+                };
+                let updated = modified(&path);
+                let names = dedupe(names.get(&id).cloned());
+                let mut session = Session::new(origin, id, Some(path));
+                session.names = names;
+                session.updated = updated;
+                session
+            })
+            .collect()
+    }
+
+    /// Threads as the index lists them.
+    fn threads_in_index(con: &Connection, query: Query<'_>) -> rusqlite::Result<Vec<Session>> {
+        let mut columns = Vec::new();
+        let mut info = con.prepare("pragma table_info(threads)")?;
+        let mut rows = info.query([])?;
+        while let Some(row) = rows.next()? {
+            columns.push(sqlite::text(row.get_ref(1)?));
+        }
+        if !["id", "rollout_path"]
+            .iter()
+            .all(|needed| columns.iter().any(|column| column == needed))
+        {
+            return Err(rusqlite::Error::InvalidColumnName(
+                "threads table has no id/rollout_path".to_string(),
+            ));
+        }
+        // Older versions of the index lack some of these.
+        let col = |name: &str, default: &str| {
+            if columns.iter().any(|column| column == name) {
+                name.to_string()
+            } else {
+                format!("{default} as {name}")
+            }
+        };
+        let mut sql = format!(
+            "select id, rollout_path, {}, {}, {}, {}, {}, {}, {} from threads",
+            col("name", "''"),
+            col("title", "''"),
+            col("first_user_message", "''"),
+            col("cwd", "''"),
+            col("updated_at", "0"),
+            col("archived", "0"),
+            col("source", "''"),
+        );
+        let mut args: Vec<String> = Vec::new();
+        if !query.id_prefix.is_empty() {
+            sql.push_str(" where id like ?");
+            args.push(format!("{}%", query.id_prefix.to_lowercase()));
+        }
+        let mut statement = con.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(args))?;
+        let mut sessions = Vec::new();
+        let non_empty = |text: String| Some(text).filter(|text| !text.is_empty());
+        while let Some(row) = rows.next()? {
+            let text = |index: usize| row.get_ref(index).map(sqlite::text);
+            let (id, rollout, name, title, first, cwd) =
+                (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
+            let updated = time::from_nanos(sqlite::nanos(row.get_ref(6)?));
+            let archived = sqlite::number(row.get_ref(7)?) != 0.0;
+            // A subagent's source is a JSON object that names its parent.
+            let subagent = text(8)?.starts_with('{');
+            if subagent && !query.subagents && query.id_prefix.is_empty() {
+                continue;
+            }
+            // An unnamed thread's title is just its first message.
+            let preview = one_line(if first.is_empty() { &title } else { &first }, 100);
+            let short_title = one_line(&title, 100);
+            let origin = Origin::Codex { archived, subagent };
+            let mut session = Session::new(origin, id, non_empty(rollout).map(PathBuf::from));
+            session.names = dedupe(
+                [name]
+                    .into_iter()
+                    .chain((short_title != preview).then_some(short_title)),
+            );
+            session.cwd = non_empty(cwd);
+            session.updated = updated;
+            session.preview = non_empty(preview);
+            sessions.push(session);
+        }
+        Ok(sessions)
+    }
+
+    /// Every rollout path in the index, which can be outside Codex's folder.
+    fn recorded(&self) -> Vec<PathBuf> {
+        let read = |con: Connection| -> rusqlite::Result<Vec<PathBuf>> {
+            let mut statement = con.prepare("select rollout_path from threads")?;
+            let mut rows = statement.query([])?;
+            let mut paths = Vec::new();
+            while let Some(row) = rows.next()? {
+                paths.push(PathBuf::from(sqlite::text(row.get_ref(0)?)));
+            }
+            Ok(paths)
+        };
+        self.index(false, &mut Blocked::default())
+            .and_then(|con| read(con).ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Store for Codex {
+    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Vec<Session> {
+        let Some(con) = self.index(true, blocked) else {
+            return self.threads_in_files(query.id_prefix, blocked);
+        };
+        match Self::threads_in_index(&con, query) {
+            Ok(mut sessions) => {
+                if !query.id_prefix.is_empty() {
+                    // Threads the index has not caught up with still count,
+                    // or a prefix could look unique when it is not.
+                    let unindexed: Vec<Session> = self
+                        .threads_in_files(query.id_prefix, blocked)
+                        .into_iter()
+                        .filter(|found| sessions.iter().all(|session| session.id != found.id))
+                        .collect();
+                    sessions.extend(unindexed);
+                }
+                sessions
+            }
+            Err(error) => {
+                warn(format_args!(
+                    "Codex index query failed ({error}); falling back to file scan"
+                ));
+                self.threads_in_files(query.id_prefix, blocked)
+            }
+        }
+    }
+
+    fn session_at(&self, path: &Path) -> Result<Session> {
+        let origin = Origin::Codex {
+            archived: false,
+            subagent: false,
+        };
+        let mut session = session_from_path(origin, path);
+        if let Some((ThreadId(thread), _)) = log_ids(path) {
+            session.id = thread;
+        }
+        Ok(session)
+    }
+
+    /// The recorded path may be out of date, as the file can have been
+    /// compressed or archived since. It also says which of a thread's logs
+    /// is current: another one is not a substitute.
+    fn locate(&self, session: &Session) -> Lookup<PathBuf> {
+        let mut blocked = Blocked::default();
+        let recorded = session.log.as_deref();
+        let found = recorded
+            .into_iter()
+            .flat_map(forms)
+            .find(|path| is_file(path, &mut blocked))
+            .or_else(|| match recorded.and_then(log_ids) {
+                Some((thread, log)) => self.find_log(&log, Some(&thread), &mut blocked),
+                None => self
+                    .rollouts(&format!("rollout-*-{}*", session.id), &mut blocked)
+                    .into_iter()
+                    .rfind(|rollout| rollout.thread.0 == session.id)
+                    .map(|rollout| rollout.path),
+            });
+        Lookup::of(found, &blocked)
+    }
+
+    /// A log and, before it, the part it shares with the logs it continues.
+    fn read(&self, path: &Path, detail: Detail) -> Result<Conversation> {
+        let mut source = path.to_path_buf();
+        let mut log = Log::read(path, detail, None)?;
+        let mut parts = Vec::new();
+        let mut sources = Vec::new();
+        // Newest first while the logs are followed back.
+        let mut earlier = Vec::new();
+        let mut seen: HashSet<LogId> = log_ids(path).map(|(_, id)| id).into_iter().collect();
+        let mut before = u64::MAX;
+        loop {
+            earlier.extend(log.start_gap(&source, before).map(Earlier::Incomplete));
+            parts.push(std::mem::take(&mut log.entries));
+            sources.push(source);
+            let Base::Log(id, end) = log.base else {
+                break;
+            };
+            before = before.min(end);
+            let found = if seen.contains(&id) {
+                Lookup::Missing
+            } else {
+                let mut blocked = Blocked::default();
+                Lookup::of(self.find_log(&id, None, &mut blocked), &blocked)
+            };
+            let found = match found {
+                Lookup::Found(found) => found,
+                Lookup::Blocked(folder) => return Err(Error::Unreadable(folder)),
+                Lookup::Missing => {
+                    earlier.push(Earlier::Incomplete(format!(
+                        "log {} (records before {before}) was not found",
+                        id.0
+                    )));
+                    break;
+                }
+            };
+            seen.insert(id);
+            log = Log::read(&found, detail, Some(before))?;
+            if !log.entries.is_empty() {
+                earlier.push(Earlier::Continues {
+                    log: found.clone(),
+                    before,
+                });
+            }
+            if log.next_ordinal < before {
+                earlier.push(Earlier::Incomplete(format!(
+                    "{} ends at record {}",
+                    found.display(),
+                    log.next_ordinal
+                )));
+                parts.push(log.entries);
+                sources.push(found);
+                break;
+            }
+            source = found;
+        }
+        earlier.reverse();
+        Ok(Conversation {
+            entries: parts.into_iter().rev().flatten().collect(),
+            sources,
+            earlier,
+        })
+    }
+
+    fn keep(&self, kept: &mut Kept) {
+        let unreported = &mut Blocked::default();
+        kept.root(&self.root);
+        for (base, segments) in self.rollout_folders("rollout-*.jsonl*") {
+            for rollout in glob(&base, &segments, unreported) {
+                kept.file(&self.root, &rollout);
+            }
+        }
+        for recorded in self.recorded() {
+            for form in forms(&recorded) {
+                kept.file(&self.root, &form);
+            }
+        }
+        for index in self.indexes(unreported) {
+            kept.file(&self.root, &index);
+            kept.database(&index);
+        }
+        kept.file(&self.root, &self.names_file());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rollout_is_named_after_its_thread_and_its_log() {
+        let thread = "0F900000-0000-7000-8000-000000000001";
+        let log = "0f900000-0000-7000-8000-00000000000a";
+        let ids = |name: String| log_ids(Path::new(&name)).map(|(thread, log)| (thread.0, log.0));
+        let lower = thread.to_lowercase();
+        assert_eq!(
+            ids(format!("rollout-2026-01-02T03-04-05-{thread}.jsonl")),
+            Some((lower.clone(), lower.clone()))
+        );
+        assert_eq!(
+            ids(format!(
+                "a/rollout-2026-01-02T03-04-05-{thread}_{log}.jsonl.zst"
+            )),
+            Some((lower, log.to_string()))
+        );
+        assert_eq!(ids("rollout-notes.jsonl".to_string()), None);
+    }
+
+    #[test]
+    fn a_recorded_log_may_have_been_compressed_since() {
+        let forms = |recorded: &str| forms(Path::new(recorded));
+        assert_eq!(
+            forms("a/r.jsonl"),
+            [Path::new("a/r.jsonl"), Path::new("a/r.jsonl.zst")]
+        );
+        assert_eq!(
+            forms("r.jsonl.zst"),
+            [
+                Path::new("r.jsonl.zst"),
+                Path::new("r.jsonl.zst.zst"),
+                Path::new("r.jsonl")
+            ]
+        );
+    }
+
+    #[test]
+    fn only_known_tags_are_injected_context() {
+        assert!(opens_with_tag("  <skill>x", &INJECTED_TAGS));
+        assert!(opens_with_tag("<skill name=\"a\">", &INJECTED_TAGS));
+        assert!(!opens_with_tag("<skills>", &INJECTED_TAGS));
+        assert!(!opens_with_tag("<heartbeat-monitor>", &NOTABLE_TAGS));
+        assert!(!opens_with_tag("<div>a question</div>", &INJECTED_TAGS));
+    }
+}

@@ -2,10 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-use crate::error::Error;
+use crate::time::{self, Time};
 
 pub fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
@@ -43,18 +42,14 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
-pub fn display(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-pub fn mtime(path: &Path) -> i64 {
-    fs::metadata(path)
+/// When a file was last written; `None` when that cannot be told.
+pub fn modified(path: &Path) -> Option<Time> {
+    let since_epoch = fs::metadata(path)
         .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)
-        })
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?;
+    time::from_nanos(i64::try_from(since_epoch.as_nanos()).unwrap_or(i64::MAX))
 }
 
 /// Whether a name matches a pattern whose only wildcard is `*`. As in a
@@ -81,23 +76,32 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Folders a search could not enter; they turn "not found" into an error.
-static UNREADABLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Folders a search could not enter. They turn "not found" into an error,
+/// because the fix is access, not a different reference.
+#[derive(Debug, Default)]
+pub struct Blocked(Vec<PathBuf>);
 
-fn note_unreadable(folder: &Path) {
-    UNREADABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(display(folder));
+impl Blocked {
+    fn note(&mut self, folder: &Path) {
+        self.0.push(folder.to_path_buf());
+    }
+
+    /// The one to report: the first by name.
+    pub fn first(&self) -> Option<&Path> {
+        self.0
+            .iter()
+            .min_by_key(|folder| folder.to_string_lossy())
+            .map(PathBuf::as_path)
+    }
 }
 
-/// `Path::is_file`, except that a folder that may not be entered is remembered.
-pub fn is_file(path: &Path) -> bool {
+/// `Path::is_file`, except that a folder that may not be entered is noted.
+pub fn is_file(path: &Path, blocked: &mut Blocked) -> bool {
     match fs::metadata(path) {
         Ok(meta) => meta.is_file(),
         Err(error) => {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
-                note_unreadable(path.parent().unwrap_or(path));
+                blocked.note(path.parent().unwrap_or(path));
             }
             false
         }
@@ -105,48 +109,26 @@ pub fn is_file(path: &Path) -> bool {
 }
 
 /// What two paths of one file have in common, hard links included.
-#[cfg(unix)]
-pub type FileId = (u64, u64);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileId(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
 
-#[cfg(not(unix))]
-pub type FileId = PathBuf;
+impl FileId {
+    #[cfg(unix)]
+    pub fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(Self((meta.dev(), meta.ino())))
+    }
 
-#[cfg(unix)]
-pub fn file_id(path: &Path) -> Option<FileId> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-pub fn file_id(path: &Path) -> Option<FileId> {
-    fs::canonicalize(path).ok()
-}
-
-/// How many unreadable folders have been met so far.
-pub fn unreadable_count() -> usize {
-    UNREADABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .len()
-}
-
-/// Nothing matched, but part of the store could not be searched: say so,
-/// because the fix is access, not a different reference. `since` is the
-/// count from before the search in question.
-pub fn unreadable_folder(since: usize) -> Option<Error> {
-    let folders = UNREADABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    folders[since..]
-        .iter()
-        .min()
-        .map(|folder| Error::Unreadable(PathBuf::from(folder)))
+    #[cfg(not(unix))]
+    pub fn of(path: &Path) -> Option<Self> {
+        fs::canonicalize(path).ok().map(Self)
+    }
 }
 
 /// Paths under `base` whose components match `segments` in turn. A folder
-/// that may not be listed is remembered, not ignored.
-pub fn glob(base: &Path, segments: &[&str]) -> Vec<PathBuf> {
+/// that may not be listed is noted, not ignored.
+pub fn glob(base: &Path, segments: &[&str], blocked: &mut Blocked) -> Vec<PathBuf> {
     let Some((segment, rest)) = segments.split_first() else {
         return vec![base.to_path_buf()];
     };
@@ -154,7 +136,7 @@ pub fn glob(base: &Path, segments: &[&str]) -> Vec<PathBuf> {
     if !segment.contains('*') {
         let next = base.join(segment);
         if next.symlink_metadata().is_ok() {
-            found.extend(glob(&next, rest));
+            found.extend(glob(&next, rest, blocked));
         }
         return found;
     }
@@ -162,14 +144,14 @@ pub fn glob(base: &Path, segments: &[&str]) -> Vec<PathBuf> {
         Ok(entries) => entries,
         Err(error) => {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
-                note_unreadable(base);
+                blocked.note(base);
             }
             return found;
         }
     };
     for entry in entries.flatten() {
         if wildcard(segment, &entry.file_name().to_string_lossy()) {
-            found.extend(glob(&entry.path(), rest));
+            found.extend(glob(&entry.path(), rest, blocked));
         }
     }
     found
