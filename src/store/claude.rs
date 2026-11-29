@@ -21,7 +21,6 @@ use crate::text::{dedupe, one_line, trim, trim_start};
 use crate::time;
 
 const TITLE_FILE: &str = "custom-title.json";
-const COMPACTED: &str = "context compacted here; earlier turns above remain in this transcript";
 
 static REMINDER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<system-reminder>.*?</system-reminder>\s*").unwrap());
@@ -151,10 +150,14 @@ impl DesktopRecord {
 }
 
 impl Claude {
+    pub fn new(root: PathBuf, desktop: PathBuf) -> Self {
+        Self { root, desktop }
+    }
+
     pub fn from_env() -> Self {
-        Self {
-            root: env_or("CLAUDE_CONFIG_DIR", || home().join(".claude")),
-            desktop: env_or("SESSION_READER_CLAUDE_DESKTOP_DIR", || {
+        Self::new(
+            env_or("CLAUDE_CONFIG_DIR", || home().join(".claude")),
+            env_or("SESSION_READER_CLAUDE_DESKTOP_DIR", || {
                 if cfg!(target_os = "macos") {
                     home()
                         .join("Library")
@@ -166,7 +169,7 @@ impl Claude {
                     env_or("XDG_CONFIG_HOME", || home().join(".config")).join("Claude")
                 }
             }),
-        }
+        )
     }
 
     fn projects(&self) -> PathBuf {
@@ -344,7 +347,7 @@ impl Store for Claude {
                     .filter_map(|block| said(block, detail))
                     .for_each(push);
             } else if is_set(record.get("isCompactSummary")) {
-                push(Event::note(COMPACTED, Detail::Dialogue));
+                push(Event::compacted());
                 if detail == Detail::Full {
                     push(Event::note(flatten_content(content), Detail::Full));
                 }

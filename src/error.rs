@@ -1,5 +1,9 @@
 //! What can go wrong, and how the command ends.
 
+// Every variant of this crate's enums is named where one is matched, so
+// adding a variant shows each place that has to decide about it.
+#![warn(clippy::wildcard_enum_match_arm)]
+
 use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;

@@ -20,8 +20,6 @@ use crate::session::{Origin, Session};
 use crate::text::{dedupe, is_space, one_line, trim, trim_start};
 use crate::time;
 
-const COMPACTED: &str = "context compacted here; earlier turns above remain in this transcript";
-
 /// Context the client injects as role=user messages. Only the tags seen in
 /// real rollouts are listed, because a user may well start a message with a
 /// tag of their own.
@@ -232,7 +230,7 @@ fn events(kind: &str, payload: Option<&Value>, detail: Detail) -> Vec<Event> {
     let ptype = str_field(fields, "type");
     let mut events = Vec::new();
     if kind == "compacted" {
-        events.push(Event::note(COMPACTED, Detail::Dialogue));
+        events.push(Event::compacted());
     } else if kind == "event_msg" && ptype == "turn_aborted" {
         let reason = text_or(fields, "reason", "interrupted");
         events.push(Event::note(
@@ -320,10 +318,12 @@ pub struct Codex {
 }
 
 impl Codex {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     pub fn from_env() -> Self {
-        Self {
-            root: env_or("CODEX_HOME", || home().join(".codex")),
-        }
+        Self::new(env_or("CODEX_HOME", || home().join(".codex")))
     }
 
     fn indexes(&self, blocked: &mut Blocked) -> Vec<PathBuf> {

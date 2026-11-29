@@ -1,5 +1,9 @@
 //! A session as its tool's store describes it, and how sessions are listed.
 
+// Every variant of this crate's enums is named where one is matched, so
+// adding a variant shows each place that has to decide about it.
+#![warn(clippy::wildcard_enum_match_arm)]
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};

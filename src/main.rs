@@ -1,38 +1,40 @@
 //! Read local Claude Code, Codex and Antigravity sessions as Markdown.
 //!
-//! This is the compiled counterpart of
-//! `skills/session-reader/scripts/session_reader.py`. The two take the same
-//! arguments and print the same bytes; `tests/test_session_reader.py` checks
-//! that when `SESSION_READER_BIN` points at this binary.
+//! This is the reference implementation. The script the skill falls back on,
+//! `skills/session-reader/scripts/session_reader.py`, takes the same
+//! arguments and follows what this prints; `tests/test_session_reader.py`
+//! compares the two when `SESSION_READER_BIN` points at this binary.
 
 mod error;
 mod event;
 mod files;
 mod json;
 mod lines;
+mod out;
 mod render;
 mod session;
 mod store;
 mod text;
 mod time;
 
-use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use error::{Error, Exit, Result};
-use event::Detail;
-use files::FileId;
-use render::{Document, Selection, TurnRange};
+use event::{Conversation, Detail};
+use out::{Destination, Output};
+use render::{Document, Selection};
 use session::{Row, Tool, sort_newest_first, table};
-use store::{Kept, Located, Lookup, Matches, Stores};
+use store::{Lookup, Matches, Stores};
 use text::{char_len, norm, thousands};
 
 const INLINE_LIMIT: usize = 20000;
+/// What the first argument is when it is not a reference to show.
 const COMMANDS: [&str; 8] = [
     "show",
     "resolve",
@@ -86,20 +88,37 @@ struct ShowArgs {
     #[arg(long, value_enum, default_value = "dialogue")]
     detail: Detail,
     /// Only turns N, A-B, A- or -B
-    #[arg(long, default_value = "", allow_hyphen_values = true)]
-    turns: String,
+    #[arg(long, allow_hyphen_values = true)]
+    turns: Option<String>,
     /// Only the last N turns
     #[arg(long, default_value_t = 0)]
     tail: usize,
     /// Write the transcript to this file and print an index
-    #[arg(long, default_value = "")]
-    out: String,
+    #[arg(long)]
+    out: Option<String>,
     /// Print everything even when it is long
     #[arg(long)]
     stdout: bool,
     /// Longer transcripts go to a file instead of stdout (characters)
     #[arg(long, default_value_t = INLINE_LIMIT)]
     inline_limit: usize,
+}
+
+impl ShowArgs {
+    fn selection(&self) -> Result<Selection> {
+        let turns = given(&self.turns).map(str::parse).transpose()?;
+        Ok(Selection::new(turns, self.tail))
+    }
+
+    fn output(&self) -> Output {
+        match given(&self.out) {
+            Some(out) => Output::File(PathBuf::from(out)),
+            None if self.stdout => Output::Print,
+            None => Output::Auto {
+                inline_limit: self.inline_limit,
+            },
+        }
+    }
 }
 
 #[derive(Args)]
@@ -117,278 +136,49 @@ struct ListArgs {
     #[command(flatten)]
     scope: Scope,
     /// Substring of the session name
-    #[arg(long, default_value = "")]
-    query: String,
+    #[arg(long)]
+    query: Option<String>,
     /// Substring of the working directory
-    #[arg(long, default_value = "")]
-    cwd: String,
+    #[arg(long)]
+    cwd: Option<String>,
     /// Updated on or after YYYY-MM-DD
-    #[arg(long, default_value = "")]
-    since: String,
+    #[arg(long)]
+    since: Option<String>,
+    /// List at most so many; 0 for all
     #[arg(long, default_value_t = 20)]
     limit: usize,
     #[arg(long)]
     json: bool,
 }
 
+/// The value of an option; an empty one counts as not given.
+fn given(option: &Option<String>) -> Option<&str> {
+    option.as_deref().filter(|value| !value.is_empty())
+}
+
+/// What a command prints, and how it ends.
 type Outcome = Result<(String, Exit)>;
 
-fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// One file per session, view and content. Ids alone are not enough: Codex
-/// ids share their leading characters, and a transcript read by path may have
-/// no id. The content hash keeps an earlier copy, and the index printed for
-/// it, intact when a session that is still growing is read again.
-fn default_output_path(
-    located: &Located,
-    detail: Detail,
-    selection: Selection,
-    document: &str,
-) -> PathBuf {
-    let session = &located.session;
-    let safe_id: String = session
-        .id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect();
-    let suffix = match selection {
-        Selection::All => String::new(),
-        Selection::Turns(turns) => format!("-turns{turns}"),
-        Selection::Tail(tail) => format!("-tail{tail}"),
-    };
-    let source = files::canonicalize(&located.log).unwrap_or_else(|_| located.log.clone());
-    std::env::temp_dir().join("session-reader").join(format!(
-        "{}-{safe_id}-{}-{}{suffix}-{}.md",
-        session.tool().as_str(),
-        text::fnv1a(&source.to_string_lossy()),
-        detail.as_str(),
-        text::fnv1a(document)
-    ))
-}
-
-/// The path of `out` with every link followed. Writing only there, and
-/// checking that very path, leaves no spelling that is checked as one file and
-/// replaces another.
-fn destination(out: &Path) -> std::io::Result<PathBuf> {
-    let mut path = std::env::current_dir()?.join(out);
-    // A link can lead to a link.
-    for _ in 0..40 {
-        // Not `file_name`, which passes over a final `/` or `/.`.
-        let text = path.as_os_str().to_string_lossy();
-        let last = text.rsplit(std::path::is_separator).next();
-        let (Some(folder), Some(name), false) = (
-            path.parent(),
-            path.file_name(),
-            matches!(last, None | Some("" | "." | "..")),
-        ) else {
-            return Err(std::io::ErrorKind::IsADirectory.into());
-        };
-        let place = real_folder(folder)?.join(name);
-        // A device is opened by the name it was given.
-        let special = fs::metadata(&place).is_ok_and(|meta| !meta.is_file());
-        if !place.is_symlink() || special {
-            return Ok(place);
-        }
-        path = place.with_file_name("").join(fs::read_link(&place)?);
-    }
-    Err(std::io::Error::other("too many links"))
-}
-
-/// A folder's path with every link followed. Missing folders are to be made
-/// later, so nothing may lead back out of one, as for the system.
-fn real_folder(mut folder: &Path) -> std::io::Result<PathBuf> {
-    let mut missing = Vec::new();
-    while fs::symlink_metadata(folder).is_err() {
-        let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else {
-            return Err(std::io::ErrorKind::NotFound.into());
-        };
-        missing.push(name);
-        folder = parent;
-    }
-    if !folder.is_dir() {
-        return Err(std::io::ErrorKind::NotADirectory.into());
-    }
-    let mut real = files::canonicalize(folder)?;
-    real.extend(missing.into_iter().rev());
-    Ok(real)
-}
-
-/// Transcripts carry whatever passed through the session, so keep the copy
-/// readable by its owner only.
-///
-/// The text goes to a new file that then takes the name, so nobody reading
-/// the old file sees it half-written, and another name of the old file (a
-/// hard link) keeps its content. Missing folders are made, and removed again
-/// if the writing fails.
-fn write_private(path: &Path, text: &str, shared_folder: bool) -> std::io::Result<()> {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    let mut made = Vec::new();
-    make_folders(folder, &mut made)
-        .and_then(|()| write_file(path, folder, text, shared_folder))
-        .inspect_err(|_| {
-            for folder in made.iter().rev() {
-                // Refused when something else has been put there.
-                if fs::remove_dir(folder).is_err() {
-                    break;
-                }
-            }
-        })
-}
-
-/// Make a folder and those above it that are missing, for their owner only,
-/// and add each one made to `made`.
-fn make_folders<'a>(folder: &'a Path, made: &mut Vec<&'a Path>) -> std::io::Result<()> {
-    let missing: Vec<&Path> = folder
-        .ancestors()
-        .take_while(|folder| fs::symlink_metadata(folder).is_err())
-        .collect();
-    #[cfg_attr(not(unix), expect(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    for folder in missing.into_iter().rev() {
-        match builder.create(folder) {
-            Ok(()) => made.push(folder),
-            // Made by another process meanwhile.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn write_file(path: &Path, folder: &Path, text: &str, shared_folder: bool) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if shared_folder && fs::metadata(folder)?.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = shared_folder;
-    if fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
-        // A device or a pipe.
-        return fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .write_all(text.as_bytes());
-    }
-    let (mut file, draft) = create_draft(folder)?;
-    let written = file.write_all(text.as_bytes());
-    drop(file);
-    written
-        .and_then(|()| fs::rename(&draft, path))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&draft);
-        })
-}
-
-/// A new file in `folder` that only its owner can read.
-fn create_draft(folder: &Path) -> std::io::Result<(fs::File, PathBuf)> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut attempt = 0;
-    loop {
-        let draft = folder.join(format!(".session-reader-{}-{attempt}", std::process::id()));
-        match options.open(&draft) {
-            Ok(file) => return Ok((file, draft)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => {
-                attempt += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Whether a path, or a folder on the way to it, is kept by a tool.
-fn leads_through(path: &Path, kept: &Kept) -> bool {
-    let mut path = path.to_path_buf();
-    loop {
-        if kept.holds(&path) {
-            return true;
-        }
-        if path.ends_with("..") {
-            // Back out of the folders before it.
-            let Ok(real) = fs::canonicalize(&path) else {
-                return false;
-            };
-            path = real;
-        } else if !path.pop() {
-            return false;
-        }
-    }
-}
-
-/// Refuse to replace what cannot be made again: a transcript being read, or
-/// anything else the tools keep. `place` is the destination of `out`, which
-/// is checked by the path it was given as and with the links followed.
-fn check_out(out: &Path, place: &Path, sources: &[PathBuf], stores: &Stores) -> Result<()> {
-    let existing = FileId::of(place);
-    if let Some(source) = sources
-        .iter()
-        .find(|source| existing.is_some() && FileId::of(source) == existing)
-    {
-        return Err(Error::OutIsSource(source.clone()));
-    }
-    if place.exists() && !place.is_dir() {
-        let kept = stores.kept();
-        if leads_through(&absolute(out), &kept) || leads_through(place, &kept) {
-            return Err(Error::OutInStores(out.to_path_buf()));
-        }
-    }
-    Ok(())
-}
-
 fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
-    let turns = match args.turns.as_str() {
-        "" => None,
-        spec => Some(spec.parse::<TurnRange>()?),
-    };
-    let selection = Selection::new(turns, args.tail);
+    // Before anything is read, so that a slip costs nothing.
+    let selection = args.selection()?;
     let located = stores.resolve_one(&args.reference, args.scope.tool, args.scope.all)?;
     let conversation = stores.read(&located, args.detail)?;
     let document = Document::new(&located, &conversation, args.detail, selection);
+    // The events are no longer needed, and can be as large as the text.
+    let Conversation {
+        sources, entries, ..
+    } = conversation;
+    drop(entries);
     let text = document.text();
     let length = char_len(&text);
-    if args.out.is_empty() && (args.stdout || length <= args.inline_limit) {
-        return Ok((text, Exit::Done));
-    }
-
-    let out = if args.out.is_empty() {
-        default_output_path(&located, args.detail, selection, &text)
-    } else {
-        PathBuf::from(&args.out)
+    let destination = match args.output() {
+        Output::Print => return Ok((text, Exit::Done)),
+        Output::Auto { inline_limit } if length <= inline_limit => return Ok((text, Exit::Done)),
+        Output::Auto { .. } => Destination::own(&located, args.detail, selection, &text)?,
+        Output::File(out) => Destination::chosen(out, &sources, stores)?,
     };
-    let cannot_write = |_| Error::CannotWrite(out.clone());
-    let place = destination(&out).map_err(cannot_write)?;
-    if !args.out.is_empty() {
-        check_out(&out, &place, &conversation.sources, stores)?;
-    }
-    // The default name carries a content hash: a file already there is this
-    // document, perhaps being read, and stays as it is.
-    let reusable =
-        args.out.is_empty() && fs::read(&place).is_ok_and(|existing| existing == text.as_bytes());
-    if !reusable {
-        write_private(&place, &text, args.out.is_empty()).map_err(cannot_write)?;
-    }
+    destination.write(&text)?;
     let report = format!(
         "{}\n\nFull transcript ({} chars, {} lines) written to:\n{}\n\n\
          Read the file by line range using the index below, or re-run with --turns A-B / --tail N\n\
@@ -397,7 +187,7 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
         document.header(),
         thousands(length),
         text.matches('\n').count(),
-        absolute(&out).display(),
+        destination.path().display(),
         document.index()
     );
     Ok((report, Exit::Done))
@@ -412,7 +202,7 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
         .map(|session| stores.locate(session))
         .collect();
     // Of several candidates, one that could not be looked for is listed as
-    // the store describes it.
+    // its store describes it.
     if let [Lookup::Blocked(folder)] = logs.as_mut_slice() {
         return Err(Error::Unreadable(std::mem::take(folder)));
     }
@@ -454,22 +244,22 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
 
 fn cmd_list(args: &ListArgs, stores: &Stores) -> Outcome {
     let mut sessions = stores.list(args.scope.tool, args.scope.all);
-    if !args.query.is_empty() {
-        let wanted = norm(&args.query);
+    if let Some(query) = given(&args.query) {
+        let wanted = norm(query);
         sessions.retain(|session| session.matches(&wanted, false));
     }
-    if !args.cwd.is_empty() {
-        let wanted = args.cwd.to_lowercase();
+    if let Some(cwd) = given(&args.cwd) {
+        let wanted = cwd.to_lowercase();
         sessions.retain(|session| session.in_cwd(&wanted));
     }
-    if !args.since.is_empty() {
-        let since = time::local_midnight(&args.since).ok_or(Error::Since)?;
+    if let Some(since) = given(&args.since) {
+        let since = time::local_midnight(since).ok_or(Error::Since)?;
         sessions.retain(|session| session.updated_or_epoch() >= since);
     }
     sort_newest_first(&mut sessions);
     let total = sessions.len();
-    if args.limit > 0 {
-        sessions.truncate(args.limit);
+    if let Some(limit) = NonZeroUsize::new(args.limit) {
+        sessions.truncate(limit.get());
     }
     let rows = sessions.iter().map(Row::listed);
     let text = if args.json {
@@ -510,23 +300,17 @@ fn arguments() -> Result<Vec<String>> {
     Ok(argv)
 }
 
-fn run() -> Outcome {
-    let cli = Cli::try_parse_from(arguments()?).unwrap_or_else(|stop| {
-        if stop.use_stderr() {
-            stop.exit(); // a usage error
-        }
-        // --help or --version
-        std::process::exit(finish(stop.print(), Exit::Done) as i32)
-    });
+fn run(cli: &Cli) -> Outcome {
     let stores = Stores::from_env();
-    match cli.command {
-        Command::Show(args) => cmd_show(&args, &stores),
-        Command::Resolve(args) => cmd_resolve(&args, &stores),
-        Command::List(args) => cmd_list(&args, &stores),
+    match &cli.command {
+        Command::Show(args) => cmd_show(args, &stores),
+        Command::Resolve(args) => cmd_resolve(args, &stores),
+        Command::List(args) => cmd_list(args, &stores),
     }
 }
 
-/// The exit code, once what was written to stdout is known to have arrived.
+/// How the command ends, once what was written to stdout is known to have
+/// arrived.
 fn finish(written: std::io::Result<()>, exit: Exit) -> Exit {
     match written.and_then(|()| std::io::stdout().flush()) {
         // A closed pipe (`| head`) is not an error worth reporting.
@@ -538,38 +322,33 @@ fn finish(written: std::io::Result<()>, exit: Exit) -> Exit {
     }
 }
 
-fn main() -> ExitCode {
-    // Past the limit set by `ulimit -f`, writing then fails like any other.
+/// Past the limit set by `ulimit -f`, let a write fail like any other
+/// instead of ending the process.
+fn ignore_file_size_signal() {
     // SAFETY: ignoring a signal installs no handler.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
-    let exit = match run() {
-        Ok((text, exit)) => finish(std::io::stdout().write_all(text.as_bytes()), exit),
-        Err(error) => {
-            error::complain(&error);
-            error.exit()
-        }
-    };
-    exit.into()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn fail(error: &Error) -> Exit {
+    error::complain(error);
+    error.exit()
+}
 
-    #[test]
-    fn writing_over_a_hard_link_leaves_the_other_name_alone() {
-        let folder =
-            std::env::temp_dir().join(format!("session-reader-unit-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        let (original, alias) = (folder.join("original"), folder.join("alias"));
-        fs::write(&original, "transcript").unwrap();
-        fs::hard_link(&original, &alias).unwrap();
-        write_private(&alias, "copy", false).unwrap();
-        let contents = [&original, &alias].map(|path| fs::read_to_string(path).unwrap());
-        fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(contents, ["transcript", "copy"]);
-    }
+fn main() -> ExitCode {
+    ignore_file_size_signal();
+    let exit = match arguments().map(Cli::try_parse_from) {
+        Err(error) => fail(&error),
+        // A usage error: clap's message and exit code.
+        Ok(Err(stop)) if stop.use_stderr() => stop.exit(),
+        // --help or --version, in colour on a terminal.
+        Ok(Err(stop)) => finish(stop.print(), Exit::Done),
+        Ok(Ok(cli)) => match run(&cli) {
+            Ok((text, exit)) => finish(std::io::stdout().write_all(text.as_bytes()), exit),
+            Err(error) => fail(&error),
+        },
+    };
+    exit.into()
 }

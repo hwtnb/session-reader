@@ -71,12 +71,14 @@ fn pbtxt_title(path: &Path) -> Option<String> {
 }
 
 impl Antigravity {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     pub fn from_env() -> Self {
-        Self {
-            root: env_or("SESSION_READER_ANTIGRAVITY_DIR", || {
-                home().join(".gemini").join("antigravity")
-            }),
-        }
+        Self::new(env_or("SESSION_READER_ANTIGRAVITY_DIR", || {
+            home().join(".gemini").join("antigravity")
+        }))
     }
 
     fn summaries_file(&self) -> PathBuf {

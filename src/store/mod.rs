@@ -2,6 +2,11 @@
 //! `skills/session-reader/references/formats.md` records the layouts assumed
 //! by the tools' modules.
 
+// Every variant of an enum is named where one is matched, here and in the
+// tools' modules, so adding a variant shows each place that has to decide
+// about it.
+#![warn(clippy::wildcard_enum_match_arm)]
+
 mod antigravity;
 mod claude;
 mod codex;
@@ -404,7 +409,131 @@ impl Stores {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::error::Exit;
+    use crate::render::{Document, Selection};
+
+    /// Stores in a folder of their own, removed when the test ends.
+    struct Fixture {
+        root: PathBuf,
+        stores: Stores,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "session-reader-store-{name}-{}",
+                std::process::id()
+            ));
+            let stores = Stores {
+                claude: Claude::new(root.join("claude"), root.join("desktop")),
+                codex: Codex::new(root.join("codex")),
+                antigravity: Antigravity::new(root.join("antigravity")),
+            };
+            Self { root, stores }
+        }
+
+        fn write(&self, relative: &str, lines: &[&str]) -> PathBuf {
+            let path = self.root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, lines.join("\n")).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_codex_thread_is_read_from_where_its_log_is_now() {
+        let fixture = Fixture::new("codex");
+        let id = "0f900000-0000-7000-8000-000000000001";
+        let name = format!("rollout-2026-01-02T03-04-05-{id}.jsonl");
+        let archived = fixture.write(
+            &format!("codex/archived_sessions/{name}"),
+            &[r#"{"timestamp":"2026-01-02T03:04:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello there"}]}}"#],
+        );
+        let stores = &fixture.stores;
+
+        // The index would still name the folder the log was in before.
+        let origin = Origin::Codex {
+            archived: true,
+            subagent: false,
+        };
+        let recorded = fixture.root.join("codex/sessions/2026/01/02").join(&name);
+        let indexed = Session::new(origin.clone(), id.to_string(), Some(recorded));
+        assert!(matches!(stores.locate(&indexed), Lookup::Found(log) if log == archived));
+        let unknown = Session::new(origin, id.replace('1', "2"), None);
+        assert!(matches!(stores.locate(&unknown), Lookup::Missing));
+
+        let located = stores.resolve_one(&id[..8], None, false).unwrap();
+        assert_eq!((located.session.id.as_str(), &located.log), (id, &archived));
+        let conversation = stores.read(&located, Detail::Dialogue).unwrap();
+        let document = Document::new(&located, &conversation, Detail::Dialogue, Selection::All);
+        assert!(document.text().contains("### User\n\nhello there"));
+        assert!(
+            document
+                .header()
+                .contains("- turns: all 1 · detail: dialogue")
+        );
+
+        let kept = stores.kept();
+        assert!(kept.holds(&fixture.root.join("codex")));
+        assert!(!kept.holds(&fixture.root));
+    }
+
+    #[test]
+    fn a_name_that_two_sessions_share_is_ambiguous() {
+        let fixture = Fixture::new("claude");
+        let ids = [
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "aaaaaaaa-0000-4000-8000-000000000002",
+        ];
+        for id in ids {
+            fixture.write(
+                &format!("claude/projects/-work/{id}.jsonl"),
+                &[
+                    r#"{"type":"user","cwd":"/work","message":{"role":"user","content":"hello"}}"#,
+                    r#"{"type":"custom-title","customTitle":"Parser  Plan"}"#,
+                ],
+            );
+        }
+        let stores = &fixture.stores;
+        let matches = stores.resolve("parser plan", None, false).unwrap();
+        assert_eq!((matches.sessions.len(), matches.by), (2, MatchedBy::Name));
+        assert_eq!(
+            stores.resolve("parser", None, false).unwrap().by,
+            MatchedBy::NameSubstring
+        );
+        assert_eq!(
+            stores.resolve("aaaaaaaa", None, false).unwrap().by,
+            MatchedBy::IdPrefix
+        );
+        assert_eq!(
+            stores
+                .resolve(ids[0], Some(Tool::Codex), false)
+                .unwrap()
+                .sessions
+                .len(),
+            0
+        );
+
+        let error = stores.resolve_one("Parser Plan", None, false).unwrap_err();
+        assert!(matches!(&error, Error::Ambiguous { sessions, .. } if sessions.len() == 2));
+        assert_eq!(error.exit(), Exit::Ambiguous);
+        let error = stores
+            .resolve_one("no such session", None, false)
+            .unwrap_err();
+        assert!(matches!(&error, Error::NoMatch(reference) if reference == "no such session"));
+        assert_eq!(error.exit(), Exit::NotFound);
+        assert_eq!(stores.list(None, false).len(), 2);
+        assert_eq!(stores.list(Some(Tool::Antigravity), false).len(), 0);
+    }
 
     #[test]
     fn references_are_told_apart_by_their_form() {

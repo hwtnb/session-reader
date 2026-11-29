@@ -1,6 +1,10 @@
 //! Events -> turns -> Markdown, plus the per-turn line index. Nothing here
 //! reads a file or can fail: a conversation that was read can be shown.
 
+// Every variant of this crate's enums is named where one is matched, so
+// adding a variant shows each place that has to decide about it.
+#![warn(clippy::wildcard_enum_match_arm)]
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;

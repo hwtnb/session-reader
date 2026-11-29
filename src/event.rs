@@ -1,5 +1,9 @@
 //! What every transcript format is read into: one flat list of events.
 
+// Every variant of this crate's enums is named where one is matched, so
+// adding a variant shows each place that has to decide about it.
+#![warn(clippy::wildcard_enum_match_arm)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -64,6 +68,14 @@ impl Event {
         Event::Thinking((detail == Detail::Full).then(|| text.to_string()))
     }
 
+    /// Where the tool replaced the context with a summary of it.
+    pub fn compacted() -> Self {
+        Event::note(
+            "context compacted here; earlier turns above remain in this transcript",
+            Detail::Dialogue,
+        )
+    }
+
     pub fn note(text: impl Into<String>, from: Detail) -> Self {
         Event::Note {
             text: text.into(),
@@ -98,7 +110,11 @@ impl Call {
         let input = input.unwrap_or(&Value::Null);
         let complete = || match input {
             Value::String(text) => text.clone(),
-            other => json::pretty(other),
+            other @ (Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Array(_)
+            | Value::Object(_)) => json::pretty(other),
         };
         Self {
             name,
@@ -221,7 +237,11 @@ fn summarize_input(value: &Value) -> String {
             }
             Err(_) => return one_line(text, CALL_SUMMARY),
         },
-        other => other,
+        other @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Array(_)
+        | Value::Object(_)) => other,
     };
     if let Value::Object(map) = value {
         // When two keys differ only by case, the later one counts.
@@ -278,7 +298,7 @@ pub fn flatten_content(content: Option<&Value>) -> String {
                     parts.push(format!("[tool: {}]", text_or(map, "tool_name", "?")));
                 }
             }
-            _ => {}
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {}
         }
     }
     parts.join("\n")

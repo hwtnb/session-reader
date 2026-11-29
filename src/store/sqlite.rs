@@ -65,6 +65,8 @@ pub fn nanos(value: ValueRef<'_>) -> i64 {
     match value {
         ValueRef::Integer(seconds) => seconds.saturating_mul(1_000_000_000),
         // The cast stops at the ends of the range and takes NaN for 0.
-        other => (number(other) * 1e9) as i64,
+        other @ (ValueRef::Null | ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_)) => {
+            (number(other) * 1e9) as i64
+        }
     }
 }
