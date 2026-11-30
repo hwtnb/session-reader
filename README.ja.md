@@ -22,23 +22,30 @@ tests/test_session_reader.py     合成データによるテスト（両実装�
 
 ## 導入
 
-スキル本体はこのリポジトリに置き、各エージェントのスキル置き場からシンボリックリンクで参照します。
+`npx skills` でスキルを導入できます。
 
 ```bash
-ln -s "$PWD/skills/session-reader" ~/.agents/skills/session-reader
+npx skills add hwtnb/session-reader
 ```
 
+これで `SKILL.md`、Python版、`references/formats.md` が配置されます。Python 3.9以上が入っていれば、そのまま使えます。
+
+クローンしたリポジトリから手動で導入する場合は、`skills/session-reader` を各エージェントのスキル置き場（例：`~/.agents/skills/session-reader`、`~/.claude/skills/session-reader`）にコピーするか、シンボリックリンクを張ります。
+
+### Rust版（任意）
+
+`npx skills` ではRustのバイナリは導入されません。Pythonのない環境で使う場合や、ネイティブバイナリを優先して使いたい場合は、Cargoで `PATH` の通った場所に導入します。
+
 ```bash
-ln -s ../../.agents/skills/session-reader ~/.claude/skills/session-reader
+cargo install --locked --git https://github.com/hwtnb/session-reader
 ```
 
-Rust版はビルドして、PATHの通った場所に置きます。
+ビルドには、Rust 1.89以上と、同梱のSQLiteをコンパイルするためのCコンパイラが必要です。
+
+クローンしたリポジトリから直接ビルドして配置することもできます。
 
 ```bash
-cargo build --release
-```
-
-```bash
+cargo build --release --locked
 install -m 755 target/release/session-reader ~/.local/bin/session-reader
 ```
 

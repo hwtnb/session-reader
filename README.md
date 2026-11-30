@@ -22,23 +22,30 @@ tests/test_session_reader.py     tests on synthetic data, shared by both impleme
 
 ## Install
 
-The skill stays in this repository, and each agent's skill folder points to it through a symbolic link.
+Install the skill with `npx skills`:
 
 ```bash
-ln -s "$PWD/skills/session-reader" ~/.agents/skills/session-reader
+npx skills add hwtnb/session-reader
 ```
 
+This installs `SKILL.md`, the Python implementation, and `references/formats.md`. If Python 3.9 or later is available, the skill works right away.
+
+To install manually from a local clone instead, copy or symlink `skills/session-reader` into your agent's skills directory (for example, `~/.agents/skills/session-reader` or `~/.claude/skills/session-reader`).
+
+### Rust CLI (optional)
+
+`npx skills` does not install the Rust binary. To use the skill without Python, or to prefer the native binary, install `session-reader` on `PATH` with Cargo:
+
 ```bash
-ln -s ../../.agents/skills/session-reader ~/.claude/skills/session-reader
+cargo install --locked --git https://github.com/hwtnb/session-reader
 ```
 
-Build the Rust implementation and put it somewhere on PATH.
+Building needs Rust 1.89 or later and a C compiler, which the bundled SQLite is built with.
+
+Or build from a local clone:
 
 ```bash
-cargo build --release
-```
-
-```bash
+cargo build --release --locked
 install -m 755 target/release/session-reader ~/.local/bin/session-reader
 ```
 
