@@ -4,10 +4,11 @@
 
 A skill that lets an agent read the raw session logs that Claude Code, Codex, and Antigravity (Gemini) keep on this machine. Give it a session ID, a deep link such as `codex://threads/<id>`, a file path, or a session name; it finds the session and prints it in one common Markdown format.
 
-The repository also includes two companion skills built on `session-reader`:
+The repository also includes three companion skills built on `session-reader`:
 
 - `second-opinion`: reads another agent's session, verifies its claims against the workspace, and returns a read-only second opinion.
 - `handoff-prompt`: drafts a short, paste-ready prompt for handing off or delegating a task to another agent using `session-reader` pointers instead of copied context.
+- `agent-board`: coordinates multiple agents through one untracked Markdown board (roles, write boundaries, and `session-reader` pointers) without auto-launching other agents.
 
 There are two implementations, with the same arguments and the same output. The Rust implementation is the reference; the Python implementation follows it.
 
@@ -25,8 +26,10 @@ skills/
 │   └── references/formats.md      each tool's storage format, and how to read it by hand when neither implementation can run
 ├── second-opinion/
 │   └── SKILL.md                   return a read-only second opinion on another agent's session
-└── handoff-prompt/
-    └── SKILL.md                   draft a paste-ready handoff prompt using session-reader pointers
+├── handoff-prompt/
+│   └── SKILL.md                   draft a paste-ready handoff prompt using session-reader pointers
+└── agent-board/
+    └── SKILL.md                   coordinate multiple agents via one untracked Markdown board
 tests/test_session_reader.py       tests on synthetic data, shared by both implementations
 ```
 
@@ -38,7 +41,7 @@ Install the skills globally with `npx skills` (omit `-g` to install only in the 
 npx skills add hwtnb/session-reader -g
 ```
 
-To install only specific skills, pass `--skill session-reader`, `--skill second-opinion`, or `--skill handoff-prompt` (`second-opinion` and `handoff-prompt` require `session-reader`). Installing `session-reader` places `SKILL.md`, the Python implementation, and `references/formats.md`; if Python 3.9 or later is available, it works right away.
+To install only specific skills, pass `--skill` with any of `session-reader`, `second-opinion`, `handoff-prompt`, or `agent-board` (the three companion skills require `session-reader`). Installing `session-reader` places `SKILL.md`, the Python implementation, and `references/formats.md`; if Python 3.9 or later is available, it works right away.
 
 To install manually from a local clone instead, copy or symlink `skills/session-reader` (and any companion skills under `skills/`) into your agent's skills directory (for example, `~/.agents/skills/` or `~/.claude/skills/`).
 

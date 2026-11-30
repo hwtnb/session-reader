@@ -4,10 +4,11 @@
 
 Claude Code、Codex、Antigravity（Gemini）がこのマシンに保存しているセッションの生ログを、エージェントに読ませるためのスキルです。セッションID、`codex://threads/<id>` のようなディープリンク、ファイルパス、セッション名のいずれかを渡すと、対象を特定して共通のMarkdown形式で出力します。
 
-あわせて、`session-reader` を前提にした補助スキルを2つ同梱しています。
+あわせて、`session-reader` を前提にした補助スキルを3つ同梱しています。
 
 - `second-opinion`：別エージェントのセッションを読み、ワークスペースの実物と照合して読み取り専用のセカンドオピニオンを返します。
 - `handoff-prompt`：文脈を長々と書き写す代わりに `session-reader` の参照を添えて、別エージェントへ作業を引き継ぐ・委譲するための短い依頼文を作成します。
+- `agent-board`：Git管理外の1枚のMarkdownボード（役割・編集境界・`session-reader` 参照）を使い、自動起動なしで複数エージェントをゆるく連携させます。
 
 読み取りの実装は2つあり、引数も出力も同じです。Rust版が基準で、Python版はそれに合わせます。
 
@@ -25,8 +26,10 @@ skills/
 │   └── references/formats.md      各ツールの保存形式と、両実装とも使えないときに手動で読む手順
 ├── second-opinion/
 │   └── SKILL.md                   他のエージェントの作業に意見を返すスキル
-└── handoff-prompt/
-    └── SKILL.md                   別エージェントへの引き継ぎ用プロンプトを作るスキル
+├── handoff-prompt/
+│   └── SKILL.md                   別エージェントへの引き継ぎ用プロンプトを作るスキル
+└── agent-board/
+    └── SKILL.md                   Git管理外の1枚のボードで複数エージェントをゆるく連携させるスキル
 tests/test_session_reader.py       合成データによるテスト（両実装共通）
 ```
 
@@ -38,7 +41,7 @@ tests/test_session_reader.py       合成データによるテスト（両実装
 npx skills add hwtnb/session-reader -g
 ```
 
-特定のスキルだけ入れる場合は `--skill session-reader`、`--skill second-opinion`、`--skill handoff-prompt` を指定します（`second-opinion` と `handoff-prompt` には `session-reader` が必要です）。`session-reader` を導入すると `SKILL.md`、Python版、`references/formats.md` が配置され、Python 3.9以上が入っていればそのまま使えます。
+特定のスキルだけ入れる場合は `--skill` に `session-reader`、`second-opinion`、`handoff-prompt`、`agent-board` のいずれかを指定します（3つの補助スキルには `session-reader` が必要です）。`session-reader` を導入すると `SKILL.md`、Python版、`references/formats.md` が配置され、Python 3.9以上が入っていればそのまま使えます。
 
 クローンしたリポジトリから手動で導入する場合は、`skills/session-reader`（必要なら `skills/` 配下の補助スキルも）を各エージェントのスキル置き場（例：`~/.agents/skills/`、`~/.claude/skills/`）にコピーするか、シンボリックリンクを張ります。
 
