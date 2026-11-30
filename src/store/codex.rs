@@ -363,9 +363,9 @@ impl Codex {
     }
 
     /// Rollout files whose name matches, in name order (which starts with
-    /// the time), so a thread's newest log comes last. Of one log's two
-    /// forms, the uncompressed is complete even while the other is being
-    /// written.
+    /// the time), so a thread's newest log comes last. Keep its name even
+    /// if the file is missing. Among existing copies, prefer the plain
+    /// file, which is complete even while the compressed one is being written.
     fn rollouts(&self, name: &str, blocked: &mut Blocked) -> Vec<Rollout> {
         let mut found: BTreeMap<String, Rollout> = BTreeMap::new();
         for (base, segments) in self.rollout_folders(name) {
@@ -379,9 +379,9 @@ impl Codex {
                 else {
                     continue;
                 };
-                let rank = |path: &Path| {
+                let mut rank = |path: &Path| {
                     let text = path.to_string_lossy().into_owned();
-                    (text.ends_with(".zst"), text)
+                    (!is_file(path, blocked), text.ends_with(".zst"), text)
                 };
                 if found
                     .get(stem)
@@ -603,13 +603,19 @@ impl Store for Codex {
             .find(|path| is_file(path, &mut blocked))
             .or_else(|| match recorded.and_then(log_ids) {
                 Some((thread, log)) => self.find_log(&log, Some(&thread), &mut blocked),
-                None => self
-                    .rollouts(&format!("rollout-*-{}*", session.id), &mut blocked)
-                    .into_iter()
-                    .rfind(|rollout| {
-                        rollout.thread.0 == session.id && is_file(&rollout.path, &mut blocked)
-                    })
-                    .map(|rollout| rollout.path),
+                None => {
+                    let logs = self.rollouts(&format!("rollout-*-{}*", session.id), &mut blocked);
+                    let newest = logs
+                        .iter()
+                        .rfind(|rollout| rollout.thread.0 == session.id)?;
+                    logs.iter()
+                        .rfind(|rollout| {
+                            rollout.thread == newest.thread
+                                && rollout.log == newest.log
+                                && is_file(&rollout.path, &mut blocked)
+                        })
+                        .map(|rollout| rollout.path.clone())
+                }
             });
         Lookup::of(found, &blocked)
     }

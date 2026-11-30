@@ -576,14 +576,19 @@ def codex_log_ids(path):
 
 def _codex_rollouts(name):
     """Rollout files whose name matches, in name order (which starts with the
-    time), so a thread's newest log comes last. Of one log's two forms, the
-    uncompressed is complete even while the other is being written."""
+    time), so a thread's newest log comes last. Keep its name even if the
+    file is missing. Among existing copies, prefer the plain file, which
+    is complete even while the compressed one is being written."""
+    def rank(path):
+        return (not is_file(path), path.endswith(".zst"), path)
+
     found = {}
     for base, segments in codex_rollout_folders(name):
         for path in glob_paths(base, segments):
             stem = re.sub(r"\.zst$", "", os.path.basename(path))
             if stem.endswith(".jsonl") and codex_log_ids(path)[0]:
-                found[stem] = min(path, found.get(stem, path), key=lambda p: (p.endswith(".zst"), p))
+                if stem not in found or rank(path) < rank(found[stem]):
+                    found[stem] = path
     return [found[stem] for stem in sorted(found)]
 
 
@@ -615,7 +620,10 @@ def codex_locate(sid, recorded=""):
     if log_id:
         return codex_find_log(log_id, thread_id)
     logs = [path for path in _codex_rollouts("rollout-*-%s*" % sid) if codex_log_ids(path)[0] == sid]
-    return next((path for path in reversed(logs) if is_file(path)), "")
+    if not logs:
+        return ""
+    newest = codex_log_ids(logs[-1])
+    return next((path for path in reversed(logs) if codex_log_ids(path) == newest and is_file(path)), "")
 
 
 def locate(session):
@@ -1784,6 +1792,8 @@ def cmd_list(args):
         wanted = args.cwd.lower()
         sessions = [s for s in sessions if s.in_cwd(wanted)]
     if args.since:
+        if not args.since.isascii():
+            raise ReaderError("--since expects YYYY-MM-DD")
         try:
             since = time.mktime(time.strptime(args.since, "%Y-%m-%d"))
         except ValueError:

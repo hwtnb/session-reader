@@ -1532,6 +1532,51 @@ class ReviewFindingTests(StoreFixture):
         self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
         self.assertIn("its transcript file is missing", err)
 
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_newest_log_is_missing_when_the_index_has_no_path(self):
+        with self.empty_stores() as (place, log):
+            archive = os.path.join(place, "codex", "archived_sessions")
+            os.makedirs(archive)
+            shutil.copyfile(log, os.path.join(archive, "rollout-2026-01-01-%s.jsonl" % CODEX_TWIN_B))
+            newest = "rollout-2026-01-02-%s_%s.jsonl" % (CODEX_TWIN_B, CODEX_CHAIN_LOG)
+            os.symlink(os.path.join(place, "gone"), os.path.join(archive, newest))
+            self.index_codex(os.path.join(place, "codex", "state_5.sqlite"), "").close()
+
+            code, out, err = self.run_cli("Indexed name", "--stdout")
+            self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
+            self.assertIn("its transcript file is missing", err)
+            code, out, err = self.run_cli("resolve", CODEX_TWIN_B, "--json")
+            self.assertEqual(code, sr.EXIT_NOT_FOUND, err)
+            self.assertEqual([(s["path"], s["note"]) for s in json.loads(out)["sessions"]], [("", "missing")])
+
+    @unittest.skipIf(os.name == "nt" or not can_zst(), "needs symlinks and zstd")
+    def test_moved_compressed_log_with_a_dangling_uncompressed_name(self):
+        with self.empty_stores() as (place, log):
+            archive = os.path.join(place, "codex", "archived_sessions")
+            os.makedirs(archive)
+            name = "rollout-2026-01-02-%s.jsonl" % CODEX_TWIN_B
+            moved = os.path.join(archive, name)
+            shutil.copyfile(log, moved)
+            compress_zst(moved)
+            os.symlink(os.path.join(place, "gone"), moved)
+            recorded = os.path.join(place, "old", name)
+            self.index_codex(os.path.join(place, "codex", "state_5.sqlite"), recorded).close()
+
+            code, out, err = self.run_cli(CODEX_TWIN_B, "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.user_texts(out), ["hello"])
+            self.assertIn("- source: " + moved + ".zst", out)
+
+    @unittest.skipIf(os.name == "nt" or not can_zst(), "needs symlinks and zstd")
+    def test_compressed_parent_with_a_dangling_uncompressed_name(self):
+        plain = self.chain_bases[1][:-4]
+        os.symlink(os.path.join(self.root, "gone"), plain)
+        self.addCleanup(os.unlink, plain)
+        code, out, err = self.run_cli(CODEX_CHAIN, "--stdout")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.user_texts(out), ["親の質問", "子の質問", "書き直した質問"])
+        self.assertNotIn("earlier history missing", out)
+
     def test_unindexed_thread_with_two_logs_is_one_session(self):
         code, out, err = self.run_cli(CODEX_TWO_LOGS, "--stdout")
         self.assertEqual(code, 0, err)
@@ -1934,6 +1979,12 @@ class UnbufferedOutputTests(OutputTests):
 
 
 class ListTests(StoreFixture):
+    def test_since_refuses_non_ascii_digits(self):
+        for date in ("２０２６-01-02", "2026-０1-02", "2026-01-0２"):
+            with self.subTest(date=date):
+                code, out, err = self.run_cli("list", "--since", date)
+                self.assertEqual((code, out, err), (sr.EXIT_ERROR, "", "--since expects YYYY-MM-DD\n"))
+
     def test_list_filters_and_orders_across_tools(self):
         code, out, _ = self.run_cli("list", "--json")
         self.assertEqual(code, 0)

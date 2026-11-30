@@ -83,7 +83,12 @@ src/render.rs     events to Markdown and the index
 src/out.rs        writing a transcript without replacing what the tools keep
 ```
 
-A new tool is a type that implements `Store`, plus an arm in each `match` of `Stores`; the compiler lists them. Two places it does not list: `Tool::ALL`, which the searches go through, and `Stores::kept`, which collects what `--out` must not replace.
+To add a tool, implement `Store` and handle the new `Tool` variant wherever the compiler reports a missing match arm. The following registrations need a manual update.
+
+- Add the tool to `Tool::ALL` so searches include it.
+- Call its `keep` method from `Stores::kept` so `--out` protects its files.
+- Teach `sniff_tool` to recognize its transcript format when a user supplies a file path.
+- Register its supported deep-link schemes in `Tool::from_scheme`.
 
 For the same input, the two implementations must agree on standard output, standard error and the exit code. The only exceptions are the `--help` text and the error text for wrong arguments (argparse and clap differ). `session-reader help` is one more: the Rust implementation prints the help, and the script looks for a session named `help`. When standard output or standard error cannot be written, the only guarantee is a non-zero exit; the exact exit code and error text need not agree. A pipe that its reader closed first (as with `| head`) is not a failure, and the command ends normally. When you change behavior, change the Rust implementation first, make the script follow, and pass the comparison above.
 
