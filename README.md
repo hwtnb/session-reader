@@ -4,37 +4,42 @@
 
 A skill that lets an agent read the raw session logs that Claude Code, Codex, and Antigravity (Gemini) keep on this machine. Give it a session ID, a deep link such as `codex://threads/<id>`, a file path, or a session name; it finds the session and prints it in one common Markdown format.
 
+The repository also includes `second-opinion`, a companion skill that uses `session-reader` to read another agent's session, verify its claims against the workspace, and return a read-only second opinion.
+
 There are two implementations, with the same arguments and the same output. The Rust implementation is the reference; the Python implementation follows it.
 
-- **Rust** (the `session-reader` command): a single binary that works where Python is not installed. The skill prefers it.
+- **Rust** (the `session-reader` command): a single binary that works where Python is not installed. The `session-reader` skill prefers it.
 - **Python** (`scripts/session_reader.py`): Python 3.9 or later, standard library only. It is the fallback when the command is not on PATH. Reading zstd-compressed Codex logs needs Python 3.14 or later, the `zstandard` module, or the `zstd` command.
 
 ## Layout
 
 ```
-Cargo.toml, src/                 Rust implementation
-skills/session-reader/
-├── SKILL.md                     instructions for the agent
-├── scripts/session_reader.py    Python implementation
-└── references/formats.md        each tool's storage format, and how to read it by hand when neither implementation can run
-tests/test_session_reader.py     tests on synthetic data, shared by both implementations
+Cargo.toml, src/                   Rust implementation
+skills/
+├── session-reader/
+│   ├── SKILL.md                   instructions for reading sessions
+│   ├── scripts/session_reader.py  Python implementation
+│   └── references/formats.md      each tool's storage format, and how to read it by hand when neither implementation can run
+└── second-opinion/
+    └── SKILL.md                   companion skill for cross-agent second opinions
+tests/test_session_reader.py       tests on synthetic data, shared by both implementations
 ```
 
 ## Install
 
-Install the skill with `npx skills`:
+Install the skills globally with `npx skills` (omit `-g` to install only in the current project):
 
 ```bash
-npx skills add hwtnb/session-reader
+npx skills add hwtnb/session-reader -g
 ```
 
-This installs `SKILL.md`, the Python implementation, and `references/formats.md`. If Python 3.9 or later is available, the skill works right away.
+To install only one skill, pass `--skill session-reader` or `--skill second-opinion` (`second-opinion` requires `session-reader`). Installing `session-reader` places `SKILL.md`, the Python implementation, and `references/formats.md`; if Python 3.9 or later is available, it works right away.
 
-To install manually from a local clone instead, copy or symlink `skills/session-reader` into your agent's skills directory (for example, `~/.agents/skills/session-reader` or `~/.claude/skills/session-reader`).
+To install manually from a local clone instead, copy or symlink `skills/session-reader` (and `skills/second-opinion` if wanted) into your agent's skills directory (for example, `~/.agents/skills/` or `~/.claude/skills/`).
 
 ### Rust CLI (optional)
 
-`npx skills` does not install the Rust binary. To use the skill without Python, or to prefer the native binary, install `session-reader` on `PATH` with Cargo:
+`npx skills` does not install the Rust binary. To use `session-reader` without Python, or to prefer the native binary, install `session-reader` on `PATH` with Cargo:
 
 ```bash
 cargo install --locked --git https://github.com/hwtnb/session-reader

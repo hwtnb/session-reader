@@ -4,33 +4,38 @@
 
 Claude Code、Codex、Antigravity（Gemini）がこのマシンに保存しているセッションの生ログを、エージェントに読ませるためのスキルです。セッションID、`codex://threads/<id>` のようなディープリンク、ファイルパス、セッション名のいずれかを渡すと、対象を特定して共通のMarkdown形式で出力します。
 
+あわせて、`session-reader` で別エージェントのセッションを読み、ワークスペースの実物と照合して読み取り専用のセカンドオピニオンを返す補助スキル `second-opinion` も同梱しています。
+
 読み取りの実装は2つあり、引数も出力も同じです。Rust版が基準で、Python版はそれに合わせます。
 
-- **Rust版**（`session-reader` コマンド）：単一バイナリで、Pythonのない環境でも動きます。スキルはこちらを優先して使います。
+- **Rust版**（`session-reader` コマンド）：単一バイナリで、Pythonのない環境でも動きます。`session-reader` スキルはこちらを優先して使います。
 - **Python版**（`scripts/session_reader.py`）：Python 3.9以上、標準ライブラリのみ。コマンドがPATHにないときの代替です。zstd圧縮されたCodexのログを読むには、Python 3.14以上、`zstandard` モジュール、`zstd` コマンドのいずれかが必要です。
 
 ## 構成
 
 ```
-Cargo.toml, src/                 Rust版
-skills/session-reader/
-├── SKILL.md                     エージェント向けの手順
-├── scripts/session_reader.py    Python版
-└── references/formats.md        各ツールの保存形式と、両実装とも使えないときに手動で読む手順
-tests/test_session_reader.py     合成データによるテスト（両実装共通）
+Cargo.toml, src/                   Rust版
+skills/
+├── session-reader/
+│   ├── SKILL.md                   セッション読み取りスキルの手順
+│   ├── scripts/session_reader.py  Python版
+│   └── references/formats.md      各ツールの保存形式と、両実装とも使えないときに手動で読む手順
+└── second-opinion/
+    └── SKILL.md                   他のエージェントの作業に意見を返すスキル
+tests/test_session_reader.py       合成データによるテスト（両実装共通）
 ```
 
 ## 導入
 
-`npx skills` でスキルを導入できます。
+`npx skills` でスキルをグローバルに導入できます（現在のプロジェクトだけに導入する場合は `-g` を外します）。
 
 ```bash
-npx skills add hwtnb/session-reader
+npx skills add hwtnb/session-reader -g
 ```
 
-これで `SKILL.md`、Python版、`references/formats.md` が配置されます。Python 3.9以上が入っていれば、そのまま使えます。
+片方だけ入れる場合は `--skill session-reader` または `--skill second-opinion` を指定します（`second-opinion` には `session-reader` が必要です）。`session-reader` を導入すると `SKILL.md`、Python版、`references/formats.md` が配置され、Python 3.9以上が入っていればそのまま使えます。
 
-クローンしたリポジトリから手動で導入する場合は、`skills/session-reader` を各エージェントのスキル置き場（例：`~/.agents/skills/session-reader`、`~/.claude/skills/session-reader`）にコピーするか、シンボリックリンクを張ります。
+クローンしたリポジトリから手動で導入する場合は、`skills/session-reader`（必要なら `skills/second-opinion` も）を各エージェントのスキル置き場（例：`~/.agents/skills/`、`~/.claude/skills/`）にコピーするか、シンボリックリンクを張ります。
 
 ### Rust版（任意）
 
