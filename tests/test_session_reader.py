@@ -200,6 +200,8 @@ class StoreFixture(unittest.TestCase):
         }
         cls.env["TMPDIR"] = os.path.join(cls.root, "tmp")
         os.makedirs(cls.env["TMPDIR"])
+        if os.name == "nt":  # where Windows itself looks; Python reads TMPDIR there too
+            cls.env["TEMP"] = cls.env["TMP"] = cls.env["TMPDIR"]
         cls.saved = {key: os.environ.get(key) for key in cls.env}
         os.environ.update(cls.env)
         tempfile.tempdir = None  # re-read TMPDIR
@@ -951,7 +953,7 @@ class ReviewFindingTests(StoreFixture):
         place = tempfile.mkdtemp(prefix="session-reader-links-")
         try:
             with mock.patch.dict(os.environ, {
-                key: os.path.join(place, os.path.basename(root)) for key, root in self.env.items() if key != "TMPDIR"
+                key: os.path.join(place, os.path.basename(root)) for key, root in self.env.items() if key not in ("TMPDIR", "TEMP", "TMP")
             }):
                 log = os.path.join(place, "rollout-2026-11-29T09-00-00-%s.jsonl" % CODEX_TWIN_A)
                 write_jsonl(log, [{"type": "response_item", "payload": {
