@@ -109,7 +109,7 @@ def damaged(path):
     return ReaderError("cannot decompress %s; the file may be damaged" % path)
 
 
-UNREADABLE = []  # folders a search could not enter; turns "not found" into an error
+UNREADABLE = []  # folders a search could not enter and files it could not open; turns "not found" into an error
 
 
 def is_file(path):
@@ -509,8 +509,11 @@ def claude_sessions(id_prefix="", desktop=None):
         sid = os.path.basename(path)[:-6]
         try:
             titles, cwd, preview = _claude_meta(path)
-        except OSError:
+        except OSError as exc:
             # Still a session: reporting it lets the read fail with the real reason.
+            # Its names are not known, though, so a search by name has not seen all there is.
+            if isinstance(exc, PermissionError) and is_file(path):
+                UNREADABLE.append(path)
             titles, cwd, preview = {"custom-title": "", "ai-title": "", "agent-name": ""}, "", ""
         updated = modified(path)
         local_id, record = by_cli.get(sid, ("", {}))
@@ -902,7 +905,8 @@ def resolve(ref, tool="", include_subagents=False):
 
     local = re.fullmatch(r"local_(%s)" % UUID_RE.pattern, ref, re.I)
     if local:
-        return claude_by_desktop_id(ref.lower()), "id"
+        # Only Claude has such ids, so another --tool finds nothing.
+        return (claude_by_desktop_id(ref.lower()) if "claude" in tools else []), "id"
 
     if UUID_RE.fullmatch(ref):
         return all_sessions(tools, ref.lower(), include_subagents), "id"
@@ -1784,7 +1788,10 @@ def cmd_resolve(args):
 
 
 def cmd_list(args):
+    mark = len(UNREADABLE)
     sessions = all_sessions((args.tool,) if args.tool else TOOLS, "", args.all)
+    for folder in sorted(set(UNREADABLE[mark:])):
+        warn("cannot read %s; the list may be incomplete" % folder)
     if args.query:
         wanted = norm(args.query)
         sessions = [s for s in sessions if s.matches(wanted, False)]

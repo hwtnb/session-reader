@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::{Kept, Query, Store, session_from_path};
 use crate::error::{Error, Result};
 use crate::event::{Call, Conversation, Detail, Entry, Event, ToolResult, flatten_content};
-use crate::files::{Blocked, env_or, glob, home, modified};
+use crate::files::{Blocked, env_or, glob, home, is_file, modified};
 use crate::json::{is_set, parse_record, str_field, text_or};
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session};
@@ -234,8 +234,14 @@ impl Claude {
                 continue;
             };
             // An unreadable file is still a session: reporting it lets the
-            // read fail with the real reason.
-            let meta = read_meta(&path).unwrap_or_default();
+            // read fail with the real reason. Its names are not known, though,
+            // so a search by name has not seen all there is.
+            let meta = read_meta(&path).unwrap_or_else(|error| {
+                if error.kind() == ErrorKind::PermissionDenied && is_file(&path, blocked) {
+                    blocked.note(&path);
+                }
+                Meta::default()
+            });
             let app = by_cli.get(&id).copied();
             let from_app = |key: &str| app.and_then(|record| record.text(key));
             let origin = Origin::Claude {

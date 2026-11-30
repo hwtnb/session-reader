@@ -243,7 +243,13 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
 }
 
 fn cmd_list(args: &ListArgs, stores: &Stores) -> Outcome {
-    let mut sessions = stores.list(args.scope.tool, args.scope.all);
+    let (mut sessions, blocked) = stores.list(args.scope.tool, args.scope.all);
+    for folder in blocked.folders() {
+        error::warn(format_args!(
+            "cannot read {}; the list may be incomplete",
+            folder.display()
+        ));
+    }
     if let Some(query) = given(&args.query) {
         let wanted = norm(query);
         sessions.retain(|session| session.matches(&wanted, false));

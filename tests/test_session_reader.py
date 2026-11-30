@@ -552,6 +552,16 @@ class ClaudeTests(StoreFixture):
             self.assertEqual(code, 0, err)
             self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [CLAUDE_ID], ref)
 
+    def test_desktop_id_belongs_to_claude_alone(self):
+        code, out, err = self.run_cli("resolve", CLAUDE_LOCAL, "--tool", "claude", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [CLAUDE_ID])
+        for tool in ("codex", "antigravity"):
+            with self.subTest(tool=tool):
+                code, out, err = self.run_cli(CLAUDE_LOCAL, "--tool", tool, "--stdout")
+                self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
+                self.assertIn('no session matches "%s"' % CLAUDE_LOCAL, err)
+
     def test_detail_levels_and_turn_slices(self):
         _, tools, _ = self.run_cli(CLAUDE_ID, "--detail", "tools")
         self.assertIn("x" * sr.RESULT_EXCERPT, tools)
@@ -817,7 +827,39 @@ class ReviewFindingTests(StoreFixture):
         for code, out, err in results:
             self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
             self.assertIn("cannot read " + folder, err)
-        self.assertEqual(listed[0], 0)  # what can be read is still listed
+        # What can be read is still listed, and the folder that cannot is named.
+        self.assertEqual(listed[0], 0)
+        self.assertEqual([s["id"] for s in json.loads(listed[1])], [CLAUDE_ID])
+        self.assertEqual(listed[2], "session-reader: cannot read %s; the list may be incomplete\n" % folder)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_log_that_cannot_be_opened_is_listed_without_its_name(self):
+        hidden = "99999999-9999-4999-8999-99999999999a"
+        folder = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-closed")
+        log = os.path.join(folder, hidden + ".jsonl")
+        write_jsonl(log, [
+            {"type": "user", "sessionId": hidden, "message": {"role": "user", "content": "x"}},
+            {"type": "custom-title", "sessionId": hidden, "customTitle": "Closed title"},
+        ])
+        self.addCleanup(shutil.rmtree, folder)
+        # The file itself is closed, then the folder lets its names be read and no more.
+        for target, mode, named in ((log, 0, log), (folder, 0o400, folder)):
+            with self.subTest(named=named):
+                os.chmod(target, mode)
+                try:
+                    listed = self.run_cli("list", "--query", "Closed title", "--json")
+                    by_name = self.run_cli("resolve", "Closed title")
+                    by_id = self.run_cli("resolve", hidden, "--json")
+                finally:
+                    os.chmod(target, 0o700)
+                warning = "session-reader: cannot read %s; the list may be incomplete\n" % named
+                self.assertEqual(listed, (0, "[]\n", warning))
+                self.assertEqual((by_name[0], by_name[1]), (sr.EXIT_ERROR, ""))
+                self.assertIn("cannot read " + named, by_name[2])
+                if named == log:  # found by its file name, which is all that is known of it
+                    self.assertEqual([s["id"] for s in json.loads(by_id[1])["sessions"]], [hidden])
+                else:
+                    self.assertEqual((by_id[0], by_id[1]), (sr.EXIT_ERROR, ""))
 
     def test_out_must_not_be_the_transcript(self):
         path = self.brain(AGY_ID)

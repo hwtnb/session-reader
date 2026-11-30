@@ -76,14 +76,14 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Folders a search could not enter. They turn "not found" into an error,
+/// Folders a search could not enter, and files it could not open. They turn "not found" into an error,
 /// because the fix is access, not a different reference.
 #[derive(Debug, Default)]
 pub struct Blocked(Vec<PathBuf>);
 
 impl Blocked {
-    fn note(&mut self, folder: &Path) {
-        self.0.push(folder.to_path_buf());
+    pub fn note(&mut self, place: &Path) {
+        self.0.push(place.to_path_buf());
     }
 
     /// The one to report: the first by name.
@@ -92,6 +92,14 @@ impl Blocked {
             .iter()
             .min_by_key(|folder| folder.to_string_lossy())
             .map(PathBuf::as_path)
+    }
+
+    /// Each of them once, in the order of their names.
+    pub fn folders(&self) -> Vec<&Path> {
+        let mut folders: Vec<&Path> = self.0.iter().map(PathBuf::as_path).collect();
+        folders.sort_by_key(|folder| folder.to_string_lossy());
+        folders.dedup();
+        folders
     }
 }
 

@@ -229,14 +229,16 @@ impl Stores {
         }
     }
 
-    /// Sessions of one tool or of all. What was found is listed even where
-    /// a folder could not be entered; `resolve` is what reports those.
-    pub fn list(&self, only: Option<Tool>, subagents: bool) -> Vec<Session> {
+    /// Sessions of one tool or of all, with the folders that could not be
+    /// entered: what was found is listed all the same.
+    pub fn list(&self, only: Option<Tool>, subagents: bool) -> (Vec<Session>, Blocked) {
         let query = Query {
             id_prefix: "",
             subagents,
         };
-        self.sessions(only, query, &mut Blocked::default())
+        let mut blocked = Blocked::default();
+        let sessions = self.sessions(only, query, &mut blocked);
+        (sessions, blocked)
     }
 
     fn sessions(
@@ -314,8 +316,13 @@ impl Stores {
         };
         let text = match reference {
             Reference::DesktopId(id) => {
+                // Only Claude has such ids, so another --tool finds nothing.
+                let sessions = match only {
+                    None | Some(Tool::Claude) => self.claude.by_desktop_id(&id, blocked)?,
+                    Some(Tool::Codex | Tool::Antigravity) => Vec::new(),
+                };
                 return Ok(Matches {
-                    sessions: self.claude.by_desktop_id(&id, blocked)?,
+                    sessions,
                     by: MatchedBy::Id,
                 });
             }
@@ -536,8 +543,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(&error, Error::NoMatch(reference) if reference == "no such session"));
         assert_eq!(error.exit(), Exit::NotFound);
-        assert_eq!(stores.list(None, false).len(), 2);
-        assert_eq!(stores.list(Some(Tool::Antigravity), false).len(), 0);
+        assert_eq!(stores.list(None, false).0.len(), 2);
+        assert_eq!(stores.list(Some(Tool::Antigravity), false).0.len(), 0);
     }
 
     #[test]
