@@ -106,7 +106,8 @@ For the same input, the two implementations must agree on standard output, stand
 
 - `--help` text and error messages for invalid arguments (`argparse` and `clap` differ).
 - `session-reader help`: the Rust implementation prints help, while the Python implementation looks for a session named `help`.
-- Write failures on standard output or standard error: only a non-zero exit is guaranteed; the exact exit code and error message need not match. (A broken pipe where the reader closes first, as with `| head`, is not treated as a failure and exits normally.)
+- Write failures on standard output or standard error: only a non-zero exit is guaranteed; the exact exit code and error message need not match. Exceptions: a broken pipe where the reader closes first (as with `| head`) is not treated as a failure and exits normally, and failing to write a warning to standard error does not change the exit code.
+- Paths containing non-UTF-8 bytes: the Rust implementation replaces invalid bytes with `U+FFFD`, while the Python implementation prints surrogate escapes such as `\udcff`.
 
 When changing behavior, update the Rust implementation first, update the Python implementation to match, and verify with the comparison test in [Tests](#tests).
 
