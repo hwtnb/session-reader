@@ -35,6 +35,7 @@ jobs:
       - name: Shared tests, Python implementation
         run: python -m unittest discover -s tests
       - name: Shared tests, Rust implementation and the comparison of the two
+        if: ${{ !cancelled() }}
         run: python -m unittest discover -s tests
         env:
           SESSION_READER_BIN: ${{ github.workspace }}/target/debug/session-reader${{ matrix.exe }}

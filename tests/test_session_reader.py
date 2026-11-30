@@ -998,9 +998,11 @@ class ReviewFindingTests(StoreFixture):
                     with self.subTest(suffix=suffix, read=path == logs[0]):
                         self.assert_out_refused(logs[0], path + suffix, "", file=path)
                 # Were the folder made, the path would lead back to the log.
+                # Windows drops the .. first, so there the path is the log.
                 with self.subTest(suffix="new/..", read=path == logs[0]):
                     target = os.path.join(folder, "new", "..", os.path.basename(path))
-                    self.assert_out_refused(logs[0], target, "cannot write the transcript", file=path)
+                    message = "" if os.name == "nt" else "cannot write the transcript"
+                    self.assert_out_refused(logs[0], target, message, file=path)
                     self.assertFalse(os.path.exists(os.path.join(folder, "new")))
 
     @unittest.skipIf(os.name == "nt", "symlinks")
@@ -1034,9 +1036,10 @@ class ReviewFindingTests(StoreFixture):
                 handle.write("old")
             before = sorted(os.walk(place))
             for target in (
-                "new/", "new/.", "new/..", ".", "..", "folder", "file.md/", "file.md/x", "file.md/../x",
+                "new/", "new/.", "new/..", ".", "..", "folder", "file.md/", "file.md/x",
                 "new/a/", "new/a/.", "new/a/..",
             ) + (() if os.name == "nt" else (  # Windows drops the .. first
+                "file.md/../x",
                 # The system would not open these either: there is no `new`.
                 "new/../x.md", "new/../folder", "new/../file.md", "new/a/../x.md", "new/a/../../file.md",
                 "a/b/../../file.md/x", "folder/new/../../file.md",
@@ -1054,8 +1057,9 @@ class ReviewFindingTests(StoreFixture):
         for target in (
             long, "new/" + long, "new/a/" + long, "new/%s/o.md" % long, "new/a/%s/b/o.md" % long,
             "folder/" + long, "folder/new/" + long, "full/new/" + long,
+        ) + (() if os.name == "nt" else (  # Windows allows paths this long
             "/".join(["p" * 200] * 30) + "/o.md",  # each name is fine, the path is not
-        ):
+        )):
             with self.subTest(out=target[:30]), self.empty_stores() as (place, log):
                 for folder in ("folder", "full"):
                     os.mkdir(os.path.join(place, folder))
