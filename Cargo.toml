@@ -2,7 +2,10 @@
 name = "session-reader"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Reads local Claude Code, Codex and Antigravity sessions as Markdown"
+license = "MIT"
+repository = "https://github.com/hwtnb/session-reader"
 publish = false
 
 [dependencies]
