@@ -3,13 +3,13 @@
 What the `session-reader` command and `scripts/session_reader.py` assume about
 each tool's files, and how to read them by hand when neither can run. None of these formats is
 documented by its vendor; they were observed on macOS in November 2026 (Claude
-Code 2.1, Codex CLI 0.172, Antigravity 2). When either breaks after an
+Code 2.1, Codex CLI 0.172, Antigravity 2). When reading breaks after an
 update, compare the store against this file first.
 
 - [Claude Code](#claude-code)
 - [Codex](#codex)
 - [Antigravity](#antigravity)
-- [Reading without the script](#reading-without-the-script)
+- [Reading by hand](#reading-by-hand)
 
 ## Claude Code
 
@@ -57,8 +57,8 @@ followed.
 
 ## Codex
 
-**Index**: `~/.codex/state_<N>.sqlite` (`$CODEX_HOME` overrides `~/.codex`; the
-script takes the highest N). Table `threads`: `id`, `rollout_path`, `name`
+**Index**: `~/.codex/state_<N>.sqlite` (`$CODEX_HOME` overrides `~/.codex`; both
+implementations take the highest N). Table `threads`: `id`, `rollout_path`, `name`
 (thread name), `title` (the first user message when the thread is unnamed),
 `first_user_message`, `cwd`, `updated_at` (epoch seconds), `updated_at_ms`
 (the same in milliseconds; newer indexes only, and preferred when set),
@@ -94,7 +94,7 @@ base's `end_ordinal_exclusive`, or 0 without a base. A log that does not, or a
 `history_base` of another shape, is reported as incomplete history, because
 that is how a change of this format would show.
 
-**Records** are `{timestamp, type, payload}`. The script reads `type:
+**Records** are `{timestamp, type, payload}`. Both implementations read `type:
 "response_item"`, by `payload.type`:
 
 | `payload.type` | Fields | Meaning |
@@ -158,7 +158,7 @@ octal-escaped. A conversation with only a couple of steps may have neither.
 `conversations/<conversation-id>.db` holds the same steps as protobuf blobs and
 is not needed.
 
-## Reading without the script
+## Reading by hand
 
 Use these when neither the command nor Python is available. `sqlite3` ships with macOS; `zstd` may
 need installing. Open databases read-only (`mode=ro`); if that fails with

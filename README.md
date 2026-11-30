@@ -2,9 +2,9 @@
 
 [日本語](README.ja.md)
 
-A skill that lets an agent read the raw session logs that Claude Code, Codex and Antigravity (Gemini) keep on this machine. Give it a session ID, a deep link such as `codex://threads/<id>`, a file path or a session name; it finds the session and prints it in one common Markdown format.
+A skill that lets an agent read the raw session logs that Claude Code, Codex, and Antigravity (Gemini) keep on this machine. Give it a session ID, a deep link such as `codex://threads/<id>`, a file path, or a session name; it finds the session and prints it in one common Markdown format.
 
-There are two implementations, with the same arguments and the same output. The Rust one is the reference; the Python script follows it.
+There are two implementations, with the same arguments and the same output. The Rust implementation is the reference; the Python implementation follows it.
 
 - **Rust** (the `session-reader` command): a single binary that works where Python is not installed. The skill prefers it.
 - **Python** (`scripts/session_reader.py`): Python 3.9 or later, standard library only. It is the fallback when the command is not on PATH. Reading zstd-compressed Codex logs needs Python 3.14 or later, the `zstandard` module, or the `zstd` command.
@@ -42,7 +42,7 @@ cargo build --release
 install -m 755 target/release/session-reader ~/.local/bin/session-reader
 ```
 
-## Use on its own
+## Standalone usage
 
 ```bash
 session-reader codex://threads/<id>
@@ -56,7 +56,7 @@ session-reader list --query "<part of the name>"
 
 ## Tests
 
-These test the Python implementation. They never touch real data; they read only synthetic data created in a temporary directory.
+Run the tests against the Python implementation. They never touch real data; they read only synthetic data created in a temporary directory.
 
 ```bash
 python3 -m unittest discover -s tests
@@ -70,17 +70,17 @@ SESSION_READER_BIN=target/debug/session-reader python3 -m unittest discover -s t
 
 The Rust unit tests run with `cargo test`.
 
-## Making changes
+## Development
 
-The Rust implementation decides what the output is. Its source is arranged by what each part knows:
+The Rust implementation defines the output. Its main modules are organized by responsibility:
 
 ```
-src/main.rs       the arguments and the three commands
-src/session.rs    a session, and how sessions are listed
-src/event.rs      the events every transcript format is read into
-src/store/        one module per tool: where its files are and how they are read
-src/render.rs     events to Markdown and the index
-src/out.rs        writing a transcript without replacing what the tools keep
+src/main.rs       arguments and the three commands
+src/session.rs    session data and listing
+src/event.rs      common events every transcript format is parsed into
+src/store/        one module per tool (file locations and readers)
+src/render.rs     Markdown and index rendering from events
+src/out.rs        safe transcript output that never replaces tool files
 ```
 
 To add a tool, implement `Store` and handle the new `Tool` variant wherever the compiler reports a missing match arm. The following registrations need a manual update.
@@ -90,8 +90,14 @@ To add a tool, implement `Store` and handle the new `Tool` variant wherever the 
 - Teach `sniff_tool` to recognize its transcript format when a user supplies a file path.
 - Register its supported deep-link schemes in `Tool::from_scheme`.
 
-For the same input, the two implementations must agree on standard output, standard error and the exit code. The only exceptions are the `--help` text and the error text for wrong arguments (argparse and clap differ). `session-reader help` is one more: the Rust implementation prints the help, and the script looks for a session named `help`. When standard output or standard error cannot be written, the only guarantee is a non-zero exit; the exact exit code and error text need not agree. A pipe that its reader closed first (as with `| head`) is not a failure, and the command ends normally. When you change behavior, change the Rust implementation first, make the script follow, and pass the comparison above.
+For the same input, the two implementations must agree on standard output, standard error, and the exit code, with the following exceptions:
 
-The comparison cannot find a mistake that both implementations make. When you fix a bug, first add a test whose expected values say which messages, turns and exit information of the original log must remain in the output.
+- `--help` text and error messages for invalid arguments (`argparse` and `clap` differ).
+- `session-reader help`: the Rust implementation prints help, while the Python implementation looks for a session named `help`.
+- Write failures on standard output or standard error: only a non-zero exit is guaranteed; the exact exit code and error message need not match. (A broken pipe where the reader closes first, as with `| head`, is not treated as a failure and exits normally.)
 
-The storage formats are private to each tool. If an app update breaks reading, compare `references/formats.md` with the actual files, and update the format notes as well.
+When changing behavior, update the Rust implementation first, update the Python implementation to match, and verify with the comparison test in [Tests](#tests).
+
+The comparison cannot find a mistake that both implementations make. When fixing a bug, first add a test whose expectations verify that the relevant messages, turns, and exit information from the original log remain in the output.
+
+The storage formats are private to each tool. If an app update breaks reading, compare `references/formats.md` with the actual files and update it as well.
