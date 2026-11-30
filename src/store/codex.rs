@@ -80,6 +80,9 @@ struct Rollout {
 /// The names a recorded log may have now: the index keeps the original
 /// .jsonl path even after the file has been compressed to .jsonl.zst.
 fn forms(recorded: &Path) -> Vec<PathBuf> {
+    if recorded.as_os_str().is_empty() {
+        return Vec::new();
+    }
     let mut compressed = recorded.as_os_str().to_owned();
     compressed.push(".zst");
     let mut forms = vec![recorded.to_path_buf(), PathBuf::from(compressed)];
@@ -338,7 +341,7 @@ impl Codex {
     /// The index with the highest version.
     fn index(&self, report: bool, blocked: &mut Blocked) -> Option<Connection> {
         static NAME_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"state_(\d+)\.sqlite$").unwrap());
+            LazyLock::new(|| Regex::new(r"state_([0-9]+)\.sqlite$").unwrap());
         self.indexes(blocked)
             .into_iter()
             .filter_map(|path| {
@@ -401,7 +404,9 @@ impl Codex {
         self.rollouts(&format!("rollout-*{}.jsonl*", id.0), blocked)
             .into_iter()
             .find(|rollout| {
-                rollout.log == *id && thread.is_none_or(|thread| rollout.thread == *thread)
+                rollout.log == *id
+                    && thread.is_none_or(|thread| rollout.thread == *thread)
+                    && is_file(&rollout.path, blocked)
             })
             .map(|rollout| rollout.path)
     }
@@ -595,7 +600,9 @@ impl Store for Codex {
                 None => self
                     .rollouts(&format!("rollout-*-{}*", session.id), &mut blocked)
                     .into_iter()
-                    .rfind(|rollout| rollout.thread.0 == session.id)
+                    .rfind(|rollout| {
+                        rollout.thread.0 == session.id && is_file(&rollout.path, &mut blocked)
+                    })
                     .map(|rollout| rollout.path),
             });
         Lookup::of(found, &blocked)

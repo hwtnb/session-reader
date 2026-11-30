@@ -87,7 +87,7 @@ pub struct Matches {
     pub by: MatchedBy,
 }
 
-/// A session and the transcript that was found for it.
+/// A session and its transcript, which was a file when it was looked for.
 #[derive(Debug)]
 pub struct Located {
     pub session: Session,
@@ -113,9 +113,11 @@ trait Store {
     /// The session whose transcript is at `path`, known by nothing else.
     fn session_at(&self, path: &Path) -> Result<Session>;
 
-    /// Where a session's transcript is now.
+    /// Where a session's transcript is now: a file that is there.
     fn locate(&self, session: &Session) -> Lookup<PathBuf> {
-        session.log.clone().map_or(Lookup::Missing, Lookup::Found)
+        let mut blocked = Blocked::default();
+        let found = session.log.clone().filter(|log| is_file(log, &mut blocked));
+        Lookup::of(found, &blocked)
     }
 
     fn read(&self, log: &Path, detail: Detail) -> Result<Conversation>;
@@ -376,7 +378,10 @@ impl Stores {
         match self.locate(&session) {
             Lookup::Found(log) => Ok(Located { session, log }),
             Lookup::Blocked(folder) => Err(Error::Unreadable(folder)),
-            Lookup::Missing => Err(Error::LogMissing(session.id)),
+            Lookup::Missing => Err(Error::LogMissing {
+                tool: session.tool(),
+                id: session.id,
+            }),
         }
     }
 

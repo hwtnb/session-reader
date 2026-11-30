@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::session::{Row, Session, table};
+use crate::session::{Row, Session, Tool, table};
 use crate::store::MatchedBy;
 
 /// How the command ends. `SKILL.md` tells agents what each code means.
@@ -46,8 +46,11 @@ pub enum Error {
         title: String,
         projects: PathBuf,
     },
-    /// The Codex thread whose log the index names but nothing holds.
-    LogMissing(String),
+    /// A session that is listed where no transcript file is.
+    LogMissing {
+        tool: Tool,
+        id: String,
+    },
     /// A file or folder of a store that exists but may not be read.
     Unreadable(PathBuf),
     Damaged(PathBuf),
@@ -64,9 +67,9 @@ const LISTED: usize = 30;
 impl Error {
     pub fn exit(&self) -> Exit {
         match self {
-            Error::NoMatch(_) | Error::DesktopSessionWithoutLog { .. } | Error::LogMissing(_) => {
-                Exit::NotFound
-            }
+            Error::NoMatch(_)
+            | Error::DesktopSessionWithoutLog { .. }
+            | Error::LogMissing { .. } => Exit::NotFound,
             Error::Ambiguous { .. } => Exit::Ambiguous,
             Error::ArgumentsNotUtf8
             | Error::EmptyReference
@@ -117,9 +120,10 @@ impl fmt::Display for Error {
                 "Claude desktop session {id} ({title}) has no transcript file under {}",
                 projects.display()
             ),
-            Error::LogMissing(thread) => write!(
+            Error::LogMissing { tool, id } => write!(
                 out,
-                "Codex thread {thread} is indexed but its rollout file is missing"
+                "{} session {id} is listed but its transcript file is missing",
+                tool.label()
             ),
             Error::Unreadable(path) => write!(
                 out,

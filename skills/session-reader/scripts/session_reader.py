@@ -325,7 +325,7 @@ def one_line(text, limit):
 
 def local_time(stamp):
     """ISO-8601 UTC timestamp -> local 'YYYY-MM-DD HH:MM'."""
-    match = re.match(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)", stamp or "")
+    match = re.match(r"([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})", stamp or "")
     try:
         parts = datetime.datetime(*map(int, match.groups())).timetuple() if match else None
     except ValueError:  # no such date or time
@@ -363,7 +363,11 @@ def as_time(seconds):
 
 
 def modified(path):
-    return os.stat(path).st_mtime_ns
+    """When the file was last written, or 0 when that cannot be asked."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
 
 
 def dedupe(values):
@@ -508,10 +512,7 @@ def claude_sessions(id_prefix="", desktop=None):
         except OSError:
             # Still a session: reporting it lets the read fail with the real reason.
             titles, cwd, preview = {"custom-title": "", "ai-title": "", "agent-name": ""}, "", ""
-        try:
-            updated = modified(path)
-        except OSError:
-            updated = 0
+        updated = modified(path)
         local_id, record = by_cli.get(sid, ("", {}))
         names = dedupe([titles["custom-title"], record.get("title"), titles["ai-title"], titles["agent-name"]])
         # The transcript starts in the folder the session began in; the app records where it is now.
@@ -552,7 +553,7 @@ def codex_names_file():
 def _codex_db(quiet=False):
     best, best_version = None, -1
     for path in codex_indexes():
-        match = re.search(r"state_(\d+)\.sqlite$", path)
+        match = re.search(r"state_([0-9]+)\.sqlite$", path)
         if match and int(match.group(1)) > best_version:
             best, best_version = path, int(match.group(1))
     return open_db(best, quiet) if best else None
@@ -590,7 +591,7 @@ def codex_find_log(log_id, thread_id=""):
     """Path of the log with this id (of this thread), wherever it is now."""
     for path in _codex_rollouts("rollout-*%s.jsonl*" % log_id):
         thread, log = codex_log_ids(path)
-        if log == log_id and thread_id in ("", thread):
+        if log == log_id and thread_id in ("", thread) and is_file(path):
             return path
     return ""
 
@@ -614,7 +615,14 @@ def codex_locate(sid, recorded=""):
     if log_id:
         return codex_find_log(log_id, thread_id)
     logs = [path for path in _codex_rollouts("rollout-*-%s*" % sid) if codex_log_ids(path)[0] == sid]
-    return logs[-1] if logs else ""
+    return next((path for path in reversed(logs) if is_file(path)), "")
+
+
+def locate(session):
+    """Where a session's transcript is now, or "" when no file is there."""
+    if session.tool == "codex":
+        return codex_locate(session.id, session.path)
+    return session.path if is_file(session.path) else ""
 
 
 def _codex_from_files(id_prefix):
@@ -923,13 +931,15 @@ def resolve_one(ref, tool="", include_subagents=False):
             EXIT_AMBIGUOUS,
         )
     session = sessions[0]
-    if session.tool == "codex":
-        mark = len(UNREADABLE)
-        located = codex_locate(session.id, session.path)
-        if not located:
-            raise_if_unreadable(mark)
-            raise ReaderError("Codex thread %s is indexed but its rollout file is missing" % session.id, EXIT_NOT_FOUND)
-        session.path = located
+    mark = len(UNREADABLE)
+    located = locate(session)
+    if not located:
+        raise_if_unreadable(mark)
+        raise ReaderError(
+            "%s session %s is listed but its transcript file is missing" % (TOOL_LABEL[session.tool], session.id),
+            EXIT_NOT_FOUND,
+        )
+    session.path = located
     return session
 
 
@@ -1455,11 +1465,19 @@ def render_turn(number, events, detail, results, called):
 def parse_turn_range(spec):
     """N, A-B, A- or -B as (first, last, whether it is a range); a side that
     is left out is None."""
-    match = re.fullmatch(r"(\d*)(-?)(\d*)", spec)
+    match = re.fullmatch(r"([0-9]*)(-?)([0-9]*)", spec)
     if not match or not (match.group(1) or match.group(3)):
         raise ReaderError('--turns expects N, A-B, A- or -B (got "%s")' % spec)
-    first, last = (min(int(digits), 2**64 - 1) if digits else None for digits in match.group(1, 3))
+    first, last = (_turn_number(digits) if digits else None for digits in match.group(1, 3))
     return first, last, bool(match.group(2))
+
+
+def _turn_number(digits):
+    """The number, or the largest one a turn can have when it is larger: int
+    refuses to read thousands of digits."""
+    digits = digits.lstrip("0")
+    limit = 2**64 - 1
+    return limit if len(digits) > len(str(limit)) else min(int(digits or "0"), limit)
 
 
 def turn_range_text(turns):
@@ -1727,10 +1745,8 @@ def cmd_resolve(args):
     sessions.sort(key=newest_first)
     missing = 0
     for session in sessions:
-        if session.tool != "codex":
-            continue
         mark = len(UNREADABLE)
-        located = codex_locate(session.id, session.path)
+        located = locate(session)
         if located:
             session.path = located
             continue

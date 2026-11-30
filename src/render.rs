@@ -37,7 +37,7 @@ impl FromStr for TurnRange {
 
     fn from_str(spec: &str) -> Result<Self, Error> {
         static RANGE_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^(\d*)(-?)(\d*)$").unwrap());
+            LazyLock::new(|| Regex::new(r"^([0-9]*)(-?)([0-9]*)$").unwrap());
         let found = RANGE_RE
             .captures(spec)
             .filter(|found| !found[1].is_empty() || !found[3].is_empty())

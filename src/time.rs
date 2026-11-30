@@ -9,8 +9,10 @@ pub type Time = DateTime<Utc>;
 
 /// The start of an ISO-8601 timestamp in UTC, as transcripts record them.
 pub fn parse(stamp: &str) -> Option<Time> {
-    static STAMP_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)").unwrap());
+    static STAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})")
+            .unwrap()
+    });
     let found = STAMP_RE.captures(stamp)?;
     let part = |index: usize| found[index].parse::<u32>().unwrap_or(0);
     let year = i32::try_from(part(1)).ok().filter(|year| *year > 0)?;

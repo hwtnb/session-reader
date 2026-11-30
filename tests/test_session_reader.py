@@ -1236,6 +1236,34 @@ class ReviewFindingTests(StoreFixture):
                 code, _, err = self.run_cli(log, "--out", beside)
                 self.assertEqual(code, 0, err)
 
+    def test_an_index_row_without_a_path_protects_nothing(self):
+        for recorded in (None, ""):
+            with self.subTest(recorded=recorded), self.empty_stores() as (place, log):
+                self.index_codex(os.path.join(place, "codex", "state_5.sqlite"), recorded).close()
+                with open(os.path.join(place, ".zst"), "w") as handle:
+                    handle.write("old")
+                code, _, err = self.run_cli(log, "--out", ".zst", cwd=place)
+                self.assertEqual(code, 0, err)
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_a_session_whose_transcript_is_a_link_to_nothing_is_missing(self):
+        with self.empty_stores() as (place, _):
+            gone = os.path.join(place, "gone.jsonl")
+            for sid, link in (
+                (CLAUDE_ID, os.path.join(place, "claude", "projects", "-work", CLAUDE_ID + ".jsonl")),
+                (CODEX_TWIN_B, os.path.join(
+                    place, "codex", "sessions", "2026", "01", "02", "rollout-2026-01-02T00-00-00-%s.jsonl" % CODEX_TWIN_B)),
+            ):
+                with self.subTest(sid=sid):
+                    os.makedirs(os.path.dirname(link))
+                    os.symlink(gone, link)
+                    code, out, err = self.run_cli(sid, "--stdout")
+                    self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
+                    self.assertIn("its transcript file is missing", err)
+                    code, out, err = self.run_cli("resolve", sid, "--json")
+                    self.assertEqual(code, sr.EXIT_NOT_FOUND, err)
+                    self.assertEqual([(s["path"], s["note"]) for s in json.loads(out)["sessions"]], [("", "missing")])
+
     @unittest.skipIf(os.name == "nt", "symlinks")
     def test_out_never_replaces_a_log_the_index_names_behind_a_link(self):
         with self.empty_stores() as (place, log):
@@ -1502,7 +1530,7 @@ class ReviewFindingTests(StoreFixture):
     def test_old_log_never_stands_in_for_a_lost_replacement(self):
         code, out, err = self.run_cli(CODEX_LOST, "--stdout")
         self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
-        self.assertIn("its rollout file is missing", err)
+        self.assertIn("its transcript file is missing", err)
 
     def test_unindexed_thread_with_two_logs_is_one_session(self):
         code, out, err = self.run_cli(CODEX_TWO_LOGS, "--stdout")
@@ -1755,9 +1783,23 @@ class ValueTests(StoreFixture):
             names.add(re.search(r"written to:\n(.*)", out).group(1))
         self.assertEqual(len(names), 1)
         self.assertIn("-turns1-2-", names.pop())
-        code, out, err = self.run_cli(CLAUDE_ID, "--turns", "9" * 30 + "-", "--inline-limit", "0")
+        for digits in ("9" * 30, "9" * 5000):  # Python's int refuses to read more than 4,300
+            code, out, err = self.run_cli(CLAUDE_ID, "--turns", digits + "-", "--inline-limit", "0")
+            self.assertEqual(code, 0, err)
+            self.assertIn("-turns%d--" % (2**64 - 1), out)
+
+    def test_only_ascii_digits_are_numbers(self):
+        for spelling in ("２", "-２", "1-２", "١"):
+            with self.subTest(spelling=spelling):
+                code, out, err = self.run_cli(CLAUDE_ID, "--turns", spelling)
+                self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+                self.assertIn("--turns expects", err)
+        path = self.transcript("wide.jsonl", [
+            {"type": "user", "sessionId": "s", "timestamp": "2026-01-02T０３:04:05Z", "message": {"role": "user", "content": "hi"}},
+        ])
+        code, out, err = self.run_cli(path, "--tool", "claude")
         self.assertEqual(code, 0, err)
-        self.assertIn("-turns%d--" % (2**64 - 1), out)
+        self.assertIn("## Turn 1\n", out)
 
 
 class ArgumentTests(StoreFixture):
