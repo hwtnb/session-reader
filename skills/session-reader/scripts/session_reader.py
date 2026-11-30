@@ -658,7 +658,7 @@ def codex_sessions(id_prefix="", include_subagents=False):
         def col(name, default="''"):
             return name if name in columns else default + " as " + name
 
-        sql = "select id, rollout_path, %s, %s, %s, %s, %s, %s, %s from threads" % (
+        sql = "select id, rollout_path, %s, %s, %s, %s, %s, %s, %s, %s from threads" % (
             col("name"),
             col("title"),
             col("first_user_message"),
@@ -666,6 +666,7 @@ def codex_sessions(id_prefix="", include_subagents=False):
             col("updated_at", "0"),
             col("archived", "0"),
             col("source"),
+            col("updated_at_ms", "null"),
         )
         args = ()
         if id_prefix:
@@ -678,7 +679,7 @@ def codex_sessions(id_prefix="", include_subagents=False):
     finally:
         con.close()
     sessions = []
-    for sid, rollout, name, title, first, cwd, updated, archived, source in rows:
+    for sid, rollout, name, title, first, cwd, updated, archived, source, updated_ms in rows:
         subagent = (source or "").startswith("{")
         if subagent and not include_subagents and not id_prefix:
             continue
@@ -686,9 +687,13 @@ def codex_sessions(id_prefix="", include_subagents=False):
         # An unnamed thread's title is just its first message.
         preview = one_line(first or title, 100)
         names = dedupe([name] + ([one_line(title, 100)] if one_line(title, 100) != preview else []))
-        sessions.append(
-            Session("codex", sid, rollout or "", names, cwd or "", as_time(updated), ", ".join(notes), preview)
-        )
+        # Newer indexes also keep the time to the millisecond.
+        if isinstance(updated_ms, int) and updated_ms:
+            limit = 2**63
+            updated = max(-limit, min(limit - 1, updated_ms * (SECOND // 1000)))
+        else:
+            updated = as_time(updated)
+        sessions.append(Session("codex", sid, rollout or "", names, cwd or "", updated, ", ".join(notes), preview))
     if id_prefix:
         # Threads the index has not caught up with still count, or a prefix
         # could look unique when it is not.

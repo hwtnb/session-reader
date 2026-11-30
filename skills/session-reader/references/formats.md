@@ -60,8 +60,9 @@ followed.
 **Index**: `~/.codex/state_<N>.sqlite` (`$CODEX_HOME` overrides `~/.codex`; the
 script takes the highest N). Table `threads`: `id`, `rollout_path`, `name`
 (thread name), `title` (the first user message when the thread is unnamed),
-`first_user_message`, `cwd`, `updated_at` (epoch seconds), `archived`,
-`source`. A `source` that starts with `{` marks a subagent thread.
+`first_user_message`, `cwd`, `updated_at` (epoch seconds), `updated_at_ms`
+(the same in milliseconds; newer indexes only, and preferred when set),
+`archived`, `source`. A `source` that starts with `{` marks a subagent thread.
 `~/.codex/session_index.jsonl` (`id`, `thread_name`) is the fallback for names.
 
 **Transcripts** ("rollouts"):

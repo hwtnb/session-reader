@@ -1775,6 +1775,22 @@ class ValueTests(StoreFixture):
         self.assertEqual(code, 0, err)
         self.assertEqual([s["id"] for s in json.loads(out)], [ids[1], ids[2], ids[0]])
 
+    def test_codex_threads_updated_in_one_second_are_ordered_by_the_millisecond(self):
+        ids = ["01a2025a-0000-7000-8000-0000000005%02d" % number for number in range(4)]
+        index = os.path.join(self.env["TMPDIR"], "codex-ms", "state_5.sqlite")
+        os.makedirs(os.path.dirname(index))
+        con = sqlite3.connect(index)
+        con.execute("create table threads (id text, rollout_path text, cwd text, updated_at integer, updated_at_ms integer)")
+        # The last two have no milliseconds: an index row written by an older Codex.
+        for sid, ms in zip(ids, (1767400000100, 1767400000900, None, 0)):
+            con.execute("insert into threads values (?, '', '/work/ms', ?, ?)", (sid, 1767400001 if not ms else 1767400000, ms))
+        con.commit()
+        con.close()
+        with mock.patch.dict(os.environ, {"CODEX_HOME": os.path.dirname(index)}):
+            code, out, err = self.run_cli("list", "--tool", "codex", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s["id"] for s in json.loads(out)], [ids[2], ids[3], ids[1], ids[0]])
+
     def test_a_saved_slice_is_named_by_its_turns_not_their_spelling(self):
         names = set()
         for spelling in ("1-2", "01-002"):

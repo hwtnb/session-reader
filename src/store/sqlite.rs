@@ -60,6 +60,15 @@ pub fn number(value: ValueRef<'_>) -> f64 {
     }
 }
 
+/// A column of milliseconds since 1970, in nanoseconds, when it holds any.
+pub fn millis_as_nanos(value: ValueRef<'_>) -> Option<i64> {
+    match value {
+        ValueRef::Integer(0) => None,
+        ValueRef::Integer(millis) => Some(millis.saturating_mul(1_000_000)),
+        ValueRef::Null | ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => None,
+    }
+}
+
 /// A column of seconds since 1970, in nanoseconds.
 pub fn nanos(value: ValueRef<'_>) -> i64 {
     match value {

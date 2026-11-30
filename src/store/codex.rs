@@ -481,7 +481,7 @@ impl Codex {
             }
         };
         let mut sql = format!(
-            "select id, rollout_path, {}, {}, {}, {}, {}, {}, {} from threads",
+            "select id, rollout_path, {}, {}, {}, {}, {}, {}, {}, {} from threads",
             col("name", "''"),
             col("title", "''"),
             col("first_user_message", "''"),
@@ -489,6 +489,7 @@ impl Codex {
             col("updated_at", "0"),
             col("archived", "0"),
             col("source", "''"),
+            col("updated_at_ms", "null"),
         );
         let mut args: Vec<String> = Vec::new();
         if !query.id_prefix.is_empty() {
@@ -503,7 +504,12 @@ impl Codex {
             let text = |index: usize| row.get_ref(index).map(sqlite::text);
             let (id, rollout, name, title, first, cwd) =
                 (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
-            let updated = time::from_nanos(sqlite::nanos(row.get_ref(6)?));
+            // Newer indexes also keep the time to the millisecond.
+            let updated = match sqlite::millis_as_nanos(row.get_ref(9)?) {
+                Some(nanos) => nanos,
+                None => sqlite::nanos(row.get_ref(6)?),
+            };
+            let updated = time::from_nanos(updated);
             let archived = sqlite::number(row.get_ref(7)?) != 0.0;
             // A subagent's source is a JSON object that names its parent.
             let subagent = text(8)?.starts_with('{');
