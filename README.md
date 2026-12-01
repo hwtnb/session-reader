@@ -47,13 +47,15 @@ To install manually from a local clone instead, copy or symlink `skills/session-
 
 ### Rust CLI (optional)
 
-`npx skills` does not install the Rust binary. To use `session-reader` without Python, or to prefer the native binary, install `session-reader` on `PATH` with Cargo:
+`npx skills` does not install the Rust binary. To use `session-reader` without Python, or to prefer the native binary, download a prebuilt archive for macOS (Apple silicon or Intel), Linux (`x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/hwtnb/session-reader/releases), extract it, and put `session-reader` (`session-reader.exe` on Windows) on `PATH`. Each release includes a `SHA256SUMS` file.
+
+The prebuilt binaries are unsigned. If macOS refuses to run one downloaded in a browser, remove the quarantine attribute with `xattr -d com.apple.quarantine session-reader`. The Linux binary is built on Ubuntu 24.04 and requires a C library (glibc) at least as new as Ubuntu 24.04's.
+
+To build from source instead (requires Rust 1.89 or later and a C compiler for the bundled SQLite):
 
 ```bash
 cargo install --locked --git https://github.com/hwtnb/session-reader
 ```
-
-Building needs Rust 1.89 or later and a C compiler, which the bundled SQLite is built with.
 
 Or build from a local clone:
 

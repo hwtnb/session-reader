@@ -47,13 +47,15 @@ npx skills add hwtnb/session-reader -g
 
 ### Rust版（任意）
 
-`npx skills` ではRustのバイナリは導入されません。Pythonのない環境で使う場合や、ネイティブバイナリを優先して使いたい場合は、Cargoで `PATH` の通った場所に導入します。
+`npx skills` ではRustのバイナリは導入されません。Pythonのない環境で使う場合や、ネイティブバイナリを優先して使いたい場合は、[GitHub Releases](https://github.com/hwtnb/session-reader/releases) からお使いの環境（macOS Apple Silicon / Intel、Linux `x86_64`、Windows `x86_64`）向けのアーカイブを取得して展開し、`session-reader`（Windowsは `session-reader.exe`）を `PATH` の通った場所に置きます。各リリースにはチェックサム用の `SHA256SUMS` を添付しています。
+
+配布バイナリは未署名です。macOSでブラウザからダウンロードしたバイナリの実行が止められた場合は、`xattr -d com.apple.quarantine session-reader` で隔離属性を外してください。Linux版はUbuntu 24.04上でビルドしているため、それ以降のCライブラリ（glibc）が必要です。
+
+ソースからビルドして導入することもできます（Rust 1.89以上と、同梱のSQLiteをコンパイルするためのCコンパイラが必要です）。
 
 ```bash
 cargo install --locked --git https://github.com/hwtnb/session-reader
 ```
-
-ビルドには、Rust 1.89以上と、同梱のSQLiteをコンパイルするためのCコンパイラが必要です。
 
 クローンしたリポジトリから直接ビルドして配置することもできます。
 
