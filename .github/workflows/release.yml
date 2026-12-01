@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Version and release notes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag, both implementations and the release notes agree
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          script_version="$(python3 skills/session-reader/scripts/session_reader.py --version)"
+          if [ "$cargo_version" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $cargo_version"
+            exit 1
+          fi
+          if [ "$script_version" != "session-reader $version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but the script says $script_version"
+            exit 1
+          fi
+          if [ ! -s "docs/releases/$GITHUB_REF_NAME.md" ]; then
+            echo "::error::docs/releases/$GITHUB_REF_NAME.md is missing or empty"
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, archive: tar.gz }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, archive: tar.gz }
+          - { target: aarch64-apple-darwin, os: macos-15, archive: tar.gz }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025, archive: zip, exe: .exe }
+    env:
+      ASSET_NAME: session-reader-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+      BIN_PATH: target/${{ matrix.target }}/release/session-reader${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Shared tests on the binary that is released
+        run: python -m unittest discover -s tests
+        env:
+          SESSION_READER_BIN: ${{ github.workspace }}/${{ env.BIN_PATH }}
+      - name: Stage the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package dist
+          cp "$BIN_PATH" README.md README.ja.md LICENSE package/
+      - name: Package for Unix
+        if: matrix.archive == 'tar.gz'
+        run: tar -czf "dist/$ASSET_NAME" -C package .
+      - name: Package for Windows
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $items = Get-ChildItem -Force -Path package
+          Compress-Archive -Path $items.FullName -DestinationPath "dist/$env:ASSET_NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ASSET_NAME }}
+          path: dist/${{ env.ASSET_NAME }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: session-reader-${{ github.ref_name }}-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum session-reader-"$GITHUB_REF_NAME"-* > SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          kind=()
+          case "$GITHUB_REF_NAME" in
+            *-*) kind=(--prerelease) ;;  # v1.2.3-rc.1
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" \
+            --verify-tag \
+            "${kind[@]}"
