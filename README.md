@@ -117,7 +117,7 @@ For the same input, the two implementations must agree on standard output, stand
 - Write failures on standard output or standard error: only a non-zero exit is guaranteed; the exact exit code and error message need not match. Exceptions: a broken pipe where the reader closes first (as with `| head`) is not treated as a failure and exits normally, and failing to write a warning to standard error does not change the exit code.
 - Paths containing non-UTF-8 bytes: the Rust implementation replaces invalid bytes with `U+FFFD`, while the Python implementation prints surrogate escapes such as `\udcff`.
 - Windows with automatic daylight saving time disabled: the Rust implementation reads only the time zone name from Windows and still applies daylight saving time when displaying times and evaluating `--since`, whereas the Python implementation follows the Windows setting. To work around this in the Rust implementation, set `TZ` to a fixed-offset time zone (for example, `PST8`).
-- Timestamps after `9999-12-30T22:00:00Z`: the Rust implementation omits the timestamp on that turn, while the Python implementation prints it.
+- Timestamps from `9999-12-30T22:00:01Z` onward (after truncating fractional seconds): the Rust implementation omits the timestamp on that turn, while the Python implementation depends on the platform's `localtime` range (it prints the timestamp on Unix and macOS; Windows's C runtime does not support year 9999).
 
 When changing behavior, update the Rust implementation first, update the Python implementation to match, and verify with the comparison test in [Tests](#tests).
 

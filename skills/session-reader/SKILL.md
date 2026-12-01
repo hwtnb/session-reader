@@ -40,7 +40,7 @@ session-reader "<reference>"
 ```
 
 If `session-reader` is not on PATH, run the bundled script with the same
-arguments; it prints exactly the same output and needs only Python 3.9+
+arguments; it prints the same output and needs only Python 3.9+
 (compressed Codex sessions also need Python 3.14+, the `zstandard` module, or
 the `zstd` command):
 
