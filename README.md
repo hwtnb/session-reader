@@ -112,10 +112,12 @@ To add a tool, implement `Store` and handle the new `Tool` variant wherever the 
 
 For the same input, the two implementations must agree on standard output, standard error, and the exit code, with the following exceptions:
 
-- `--help` text and error messages for invalid arguments (`argparse` and `clap` differ).
+- `--help` text and invalid arguments (`argparse` and `clap` differ in error messages, and can also differ in exit code when an option value starts with `-`, such as `--since -2026-01-03`, where Rust exits 2 and Python exits 1).
 - `session-reader help`: the Rust implementation prints help, while the Python implementation looks for a session named `help`.
 - Write failures on standard output or standard error: only a non-zero exit is guaranteed; the exact exit code and error message need not match. Exceptions: a broken pipe where the reader closes first (as with `| head`) is not treated as a failure and exits normally, and failing to write a warning to standard error does not change the exit code.
 - Paths containing non-UTF-8 bytes: the Rust implementation replaces invalid bytes with `U+FFFD`, while the Python implementation prints surrogate escapes such as `\udcff`.
+- Windows with automatic daylight saving time disabled: the Rust implementation reads only the time zone name from Windows and still applies daylight saving time when displaying times and evaluating `--since`, whereas the Python implementation follows the Windows setting. To work around this in the Rust implementation, set `TZ` to a fixed-offset time zone (for example, `PST8`).
+- Timestamps after `9999-12-30T22:00:00Z`: the Rust implementation omits the timestamp on that turn, while the Python implementation prints it.
 
 When changing behavior, update the Rust implementation first, update the Python implementation to match, and verify with the comparison test in [Tests](#tests).
 
