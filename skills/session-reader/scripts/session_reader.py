@@ -333,6 +333,25 @@ def local_time(stamp):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(calendar.timegm(parts))) if parts else ""
 
 
+def local_midnight(date):
+    """Local midnight of 'YYYY-MM-DD' in nanoseconds.
+
+    The month and the day may be one digit, and such a day may be padded with
+    a space, as `date +%e` prints it.
+    """
+    match = re.fullmatch(r"([0-9]{4})-([0-9]{1,2})-([0-9]{1,2}| [0-9])", date.strip(" \t\n\f\r"))
+    try:
+        day = datetime.date(*map(int, match.groups())) if match else None
+    except ValueError:  # no such date
+        day = None
+    if not day:
+        raise ReaderError("--since expects YYYY-MM-DD")
+    try:
+        return int(time.mktime(day.timetuple())) * SECOND
+    except (OverflowError, OSError):  # further from today than this system counts
+        return float("inf") if day > datetime.date.today() else float("-inf")
+
+
 def first_stamp(events):
     """The local time of the first event that has a readable one."""
     return next(filter(None, (local_time(event.ts) for event in events)), "")
@@ -1799,13 +1818,8 @@ def cmd_list(args):
         wanted = args.cwd.lower()
         sessions = [s for s in sessions if s.in_cwd(wanted)]
     if args.since:
-        if not args.since.isascii():
-            raise ReaderError("--since expects YYYY-MM-DD")
-        try:
-            since = time.mktime(time.strptime(args.since, "%Y-%m-%d"))
-        except ValueError:
-            raise ReaderError("--since expects YYYY-MM-DD")
-        sessions = [s for s in sessions if s.updated >= int(since) * SECOND]
+        since = local_midnight(args.since)
+        sessions = [s for s in sessions if s.updated >= since]
     sessions.sort(key=newest_first)
     total = len(sessions)
     sessions = sessions[: args.limit] if args.limit else sessions

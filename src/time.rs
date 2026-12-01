@@ -35,17 +35,18 @@ pub fn local(time: Time) -> String {
         .to_string()
 }
 
-/// Local midnight of `YYYY-MM-DD`.
+/// Local midnight of `YYYY-MM-DD`. The month and the day may be one digit,
+/// and such a day may be padded with a space, as `date +%e` prints it.
 pub fn local_midnight(date: &str) -> Option<Time> {
-    let date = Date::strptime("%Y-%m-%d", date).ok()?;
+    static DATE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2}| [0-9])$").unwrap());
+    let found = DATE_RE.captures(date.trim_matches(|c: char| c.is_ascii_whitespace()))?;
+    let part = |index: usize| found[index].trim_start().parse::<i8>().ok();
+    let year = found[1].parse::<i16>().ok().filter(|year| *year > 0)?;
+    let date = Date::new(year, part(2)?, part(3)?).ok()?;
     let midnight = TimeZone::system().to_timestamp(date.at(0, 0, 0, 0));
-    // A day at either end of the calendar can fall outside what a time holds.
-    let end = if date.year() > 0 {
-        Time::MAX
-    } else {
-        Time::MIN
-    };
-    Some(midnight.unwrap_or(end))
+    // The last day of the calendar can fall outside what a time holds.
+    Some(midnight.unwrap_or(Time::MAX))
 }
 
 #[cfg(test)]
@@ -77,10 +78,34 @@ mod tests {
 
     #[test]
     fn a_day_at_the_end_of_the_calendar_is_still_a_day() {
-        assert!(local_midnight("2026-06-01").is_some());
-        assert!(local_midnight("9999-12-31").is_some());
-        for date in ["", "soon", "2026-02-30", "2026-06-01x"] {
-            assert_eq!(local_midnight(date), None, "{date}");
+        let day = local_midnight("2026-06-01");
+        assert!(day.is_some());
+        for date in [
+            "2026-6-1",
+            "2026-06-1",
+            "2026-06- 1",
+            " 2026-06-01",
+            "2026-06-01\n",
+        ] {
+            assert_eq!(local_midnight(date), day, "{date:?}");
+        }
+        assert!(local_midnight("0001-01-01") < day);
+        assert!(local_midnight("9999-12-31") > day);
+        for date in [
+            "",
+            "soon",
+            "2026-02-30",
+            "2026-06-01x",
+            "+2026-06-01",
+            "26-06-01",
+            "0000-01-01",
+            "2026-06-001",
+            "2026 -06-01",
+            "2026-06- 01",
+            "2026-06-  1",
+            "2026- 6-01",
+        ] {
+            assert_eq!(local_midnight(date), None, "{date:?}");
         }
     }
 

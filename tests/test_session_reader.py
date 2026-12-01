@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -2029,6 +2030,44 @@ class UnbufferedOutputTests(OutputTests):
 class ListTests(StoreFixture):
     def test_since_refuses_non_ascii_digits(self):
         for date in ("２０２６-01-02", "2026-０1-02", "2026-01-0２"):
+            with self.subTest(date=date):
+                code, out, err = self.run_cli("list", "--since", date)
+                self.assertEqual((code, out, err), (sr.EXIT_ERROR, "", "--since expects YYYY-MM-DD\n"))
+
+    def test_since_starts_at_local_midnight_however_the_date_is_written(self):
+        before, on = "88888888-8888-4888-8888-888888888881", "88888888-8888-4888-8888-888888888882"
+        folder = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-midnight")
+        self.addCleanup(shutil.rmtree, folder)
+        midnight = int(time.mktime((2031, 5, 7, 0, 0, 0, 0, 0, -1)))
+        for sid, moment in ((before, midnight - 1), (on, midnight)):
+            path = os.path.join(folder, sid + ".jsonl")
+            write_jsonl(path, [{"type": "user", "sessionId": sid, "message": {"role": "user", "content": "x"}}])
+            os.utime(path, ns=(moment * 10**9, moment * 10**9))
+
+        def listed(*since):
+            code, out, err = self.run_cli("list", "--all", "--json", *since)
+            self.assertEqual((code, err), (0, ""))
+            return [session["id"] for session in json.loads(out)]
+
+        everything = listed()
+        self.assertEqual(everything[:2], [on, before])
+        self.assertGreater(len(everything), 2)
+        self.assertEqual(listed("--since", "2031-05-06"), [on, before])
+        for date in ("2031-05-07", "2031-5-7", "2031-05-7", "2031-5-07", "2031-05- 7", " 2031-05-07", "2031-05-07 ",
+                     "\t2031-05-07\n"):
+            with self.subTest(date=date):
+                self.assertEqual(listed("--since", date), [on])
+        for date in ("0001-01-01", "1601-01-01", "1969-12-31", "1970-01-01"):
+            with self.subTest(date=date):
+                self.assertEqual(listed("--since", date), everything)
+        for date in ("2031-05-08", "9999-12-30", "9999-12-31"):
+            with self.subTest(date=date):
+                self.assertEqual(self.run_cli("list", "--all", "--since", date), (0, "no sessions match\n", ""))
+
+    def test_since_refuses_what_is_not_one_date(self):
+        for date in ("+2026-01-03", "26-01-03", "0000-01-01", "02026-01-03", "2026-01-003", "2026-001-03", "2026-02-30",
+                     "2026-00-10", "2026-13-01", "2026-01-03x", "2026 -01-03", "2026/01/03", "20260103", "2026-01-03T00",
+                     "2026-01- 03", "2026-01-  3", "2026- 1-03", " "):
             with self.subTest(date=date):
                 code, out, err = self.run_cli("list", "--since", date)
                 self.assertEqual((code, out, err), (sr.EXIT_ERROR, "", "--since expects YYYY-MM-DD\n"))
