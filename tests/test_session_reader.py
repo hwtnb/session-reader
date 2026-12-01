@@ -2045,22 +2045,26 @@ class ListTests(StoreFixture):
             os.utime(path, ns=(moment * 10**9, moment * 10**9))
 
         def listed(*since):
-            code, out, err = self.run_cli("list", "--all", "--json", *since)
+            code, out, err = self.run_cli("list", "--all", "--json", "--limit", "0", *since)
             self.assertEqual((code, err), (0, ""))
             return [session["id"] for session in json.loads(out)]
 
+        def of_the_two(*since):  # whatever else the stores hold, and whenever this runs
+            return [sid for sid in listed(*since) if sid in (before, on)]
+
         everything = listed()
-        self.assertEqual(everything[:2], [on, before])
         self.assertGreater(len(everything), 2)
-        self.assertEqual(listed("--since", "2031-05-06"), [on, before])
+        self.assertEqual(of_the_two(), [on, before])
+        self.assertEqual(of_the_two("--since", "2031-05-06"), [on, before])
+        self.assertEqual(of_the_two("--since", "2031-05-08"), [])
         for date in ("2031-05-07", "2031-5-7", "2031-05-7", "2031-5-07", "2031-05- 7", " 2031-05-07", "2031-05-07 ",
                      "\t2031-05-07\n"):
             with self.subTest(date=date):
-                self.assertEqual(listed("--since", date), [on])
+                self.assertEqual(of_the_two("--since", date), [on])
         for date in ("0001-01-01", "1601-01-01", "1969-12-31", "1970-01-01"):
             with self.subTest(date=date):
                 self.assertEqual(listed("--since", date), everything)
-        for date in ("2031-05-08", "9999-12-30", "9999-12-31"):
+        for date in ("9999-12-30", "9999-12-31"):
             with self.subTest(date=date):
                 self.assertEqual(self.run_cli("list", "--all", "--since", date), (0, "no sessions match\n", ""))
 
