@@ -30,12 +30,14 @@ append-only. Files reach hundreds of megabytes.
 Flags that change how a `user` record should be read: `isSidechain` (subagent
 traffic; skipped), `isMeta` (harness-injected text; full detail only),
 `isCompactSummary` (the summary inserted when context was compacted; earlier
-records stay in the file). User strings starting with `<task-notification`,
-`<local-command-stdout>`, `<bash-stdout>` or `<system-reminder>` are harness
-messages, not something the user typed.
+records stay in the file when compacted in place, or sit in a previous session
+file when the transcript opens with the summary). User strings starting with
+`<task-notification`, `<local-command-stdout>`, `<bash-stdout>` or
+`<system-reminder>` are harness messages, not something the user typed.
 
-Every other `type` (`api-request`, `attachment`, `file-history-snapshot`,
-`last-prompt`, `mode`, …) is bookkeeping and is ignored.
+Besides the title and `derived-from` records below, every other `type`
+(`api-request`, `attachment`, `file-history-snapshot`, `last-prompt`, `mode`,
+…) is bookkeeping and is ignored.
 
 **Names** are records inside the transcript, re-appended as it grows, so the
 current one is near the end: `custom-title` (`customTitle`), `ai-title`
@@ -49,11 +51,45 @@ and holds the `title` shown in the app, plus `cwd` (where the session is now)
 and `originCwd`. The transcript's own `cwd` is where the session started, so a
 session moved to another folder is matched by any of the three.
 
+**Continuation across files**: newer transcripts (observed from late November
+2026) carry a `derived-from` record whose `sessions` array lists what the
+process did, oldest first — including unrelated launches, `resume`, `clear`,
+and plain forks, not only this session's ancestors. Because the format is
+undocumented, the rules below are inferred from observed files:
+
+- A transcript **opens from a summary** when the first record of the main
+  conversation has `isCompactSummary`. That first record is the first one of
+  `type` `user` or `assistant`, not `isSidechain`, that is such a summary or
+  says something: records that hold only harness text (`isMeta`, or the
+  harness strings above) come before the conversation and are passed over.
+  Its opening note says the earlier turns are not in the file; later in-place
+  compactions in the same file keep the usual note. Subagent-only logs are not
+  treated as opening from a summary.
+- Its **parent** (`- follows:`) is taken from the first matching `derived-from`
+  record before the conversation opens: an entry `{"id": P, "via": "compact"}`
+  immediately followed by `{"id": P, "via": "fork"}` (with `P` non-empty and
+  different from this session's ID) that either ends `sessions` or is
+  immediately followed by `{"via": "launch", "started": <this session id>}`.
+  It is emitted only when the transcript also opens from a summary; a plain
+  fork without a summary holds its parent's turns in the same file. (A parent
+  that opened from a summary, compacted in place, and was then forked would
+  produce the same sequence and cannot be told apart from a continuation; no
+  real example has been seen.)
+- Its **followers** (`- followed by:`) are found by scanning regular `*.jsonl`
+  files in the same folder only (pre-filtered by searching the first 8 KiB for
+  this session's ID, then checked line by line with the same parent and
+  summary-start rule), sorted by ID and each named once even when two files
+  hold it. Unreadable folders or sibling files are
+  skipped without failing the read; matched follower files are added to the
+  `--out` overwrite-protection set.
+
 **Subagents**: `<session-id>/subagents/agent-<id>.jsonl`, same record format.
 
 **Not handled**: branches created by rewinding are read in file order, as one
-conversation. `continued-in` / `derived-from` links between transcripts are not
-followed.
+conversation. `derived-from` links are only named in the header and are never
+merged into one transcript; plain forks, `resume`/`clear` entries,
+`continued-in` links, and older summary-starting transcripts without
+`derived-from` are not linked.
 
 ## Codex
 

@@ -69,6 +69,16 @@ header for each earlier file. A fork therefore starts with its parent's turns.
 If the header says `earlier history missing`, the beginning could not be found:
 tell the user, and do not present the result as the whole conversation.
 
+A Claude Code conversation can also continue in a new session file after
+compaction, opening with a summary instead of keeping the earlier turns in the
+same file. Unlike Codex's `- continues:`, those files are not joined. When the
+link is recorded, the header names the adjacent session with `- follows:`
+(earlier turns, not included here) or `- followed by:` (later turns, not
+included here). Read the `- followed by:` session if you need the latest turns,
+or the `- follows:` session if you need what came before the summary. Older
+sessions without that link still open with a note saying the transcript starts
+from a summary and the earlier turns are not in that file.
+
 Three outcomes:
 
 - **The transcript is printed.** Short sessions come back whole. Read it.
