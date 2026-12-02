@@ -624,9 +624,11 @@ class ClaudeTests(StoreFixture):
         record = derived(twin, *went_on(twin, parent))
         line = json.dumps(record, ensure_ascii=False)
         padding = {"type": "mode", "mode": ""}
-        padding["mode"] = "x" * (8192 - line.index(parent) - len(parent) - len(json.dumps(padding)) - 1)
-        self.assertLess(len(json.dumps(padding)) + 1 + line.index(parent) + len(parent), 8193)
-        self.assertGreater(len(json.dumps(padding)) + 1 + len(line), 8192)
+        # write_jsonl ends a line the way the platform does.
+        ending = len(os.linesep)
+        padding["mode"] = "x" * (8192 - line.index(parent) - len(parent) - len(json.dumps(padding)) - ending)
+        self.assertEqual(len(json.dumps(padding)) + ending + line.index(parent) + len(parent), 8192)
+        self.assertGreater(len(json.dumps(padding)) + ending + len(line), 8192)
         logs = {
             parent: turns(parent, False),
             # Compacted, then continued in a new file; later compacted in place.
