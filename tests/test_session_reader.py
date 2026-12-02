@@ -1734,6 +1734,29 @@ class ReviewFindingTests(StoreFixture):
                 self.assertEqual(code, 0, err)
                 self.assertTrue(out.endswith("残る本文\n"), tool)
 
+    def test_only_the_final_top_level_type_selects_transcript_messages(self):
+        for tool, kind, body in [
+            ("claude", b'"type":"user"', b'"message":{"content":"text"}'),
+            ("codex", b'"type":"response_item"', b'"payload":{"type":"message","role":"user","content":"text"}'),
+        ]:
+            # Write the bytes directly so duplicate keys and invalid UTF-8 reach the reader.
+            message = b'{' + kind + b',' + body + b'}'
+            quoted = json.dumps(message.decode("ascii")).encode("ascii")
+            cases = [
+                (b'{"type":"unused","quoted":' + quoted + b',"nested":' + message + b',' + body + b'}', []),
+                (b'{"type":"unused",' + body + b',' + kind + b'}', ["text"]),
+                (b'{' + kind + b',' + body + b',"type":"unused"}', []),
+                (b'{' + body.replace(b"text", b"before\xffafter") + b',' + kind + b'}', ["before\ufffdafter"]),
+            ]
+            for line, expected in cases:
+                with self.subTest(tool=tool, line=line):
+                    path = os.path.join(self.root, "record-%s.jsonl" % tool)
+                    with open(path, "wb") as handle:
+                        handle.write(line + b"\n")
+                    code, out, err = self.run_cli(path, "--tool", tool, "--detail", "full", "--stdout")
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.user_texts(out), expected)
+
     def test_payload_of_the_wrong_type_is_skipped(self):
         sid = self.codex_log(70, [{"type": kind, "payload": payload} for kind in ("session_meta", "response_item", "event_msg")
                                   for payload in (["x"], "x", 3, True)] + [self.question("残る本文")])

@@ -1,6 +1,9 @@
 //! JSON values of a transcript, read leniently: the formats are private and
 //! change, so a value of another type than expected counts as absent.
 
+use std::fmt;
+
+use serde_core::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 /// Whether a value is there and is not false, zero or empty.
@@ -138,9 +141,139 @@ pub fn parse_record(line: &str) -> Option<Map<String, Value>> {
     }
 }
 
+/// Read only the fields used by a transcript reader. Before the type is
+/// known the reader must keep any field it might need. Unusual records use
+/// the ordinary parser, including its surrogate repair and last-key-wins rule.
+pub fn select_record(
+    line: &str,
+    keep: impl Fn(Option<&str>, &str) -> bool,
+) -> Option<Map<String, Value>> {
+    struct Fields<F>(F);
+
+    impl<'de, F: Fn(Option<&str>, &str) -> bool> Visitor<'de> for Fields<F> {
+        type Value = Map<String, Value>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a transcript record")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+            let mut record = Map::new();
+            while let Some(key) = fields.next_key::<&str>()? {
+                let kind = record.get("type").and_then(Value::as_str);
+                if key == "type" {
+                    let next: String = fields.next_value()?;
+                    if kind.is_some_and(|kind| kind != next) {
+                        return Err(de::Error::duplicate_field("type"));
+                    }
+                    record.insert(key.to_owned(), Value::String(next));
+                } else if (self.0)(kind, key) {
+                    record.insert(key.to_owned(), fields.next_value()?);
+                } else {
+                    fields.next_value_seed(Discard)?;
+                }
+            }
+            Ok(record)
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_str(line);
+    if let Ok(record) = (&mut parser).deserialize_map(Fields(keep))
+        && parser.end().is_ok()
+    {
+        return Some(record);
+    }
+    drop(parser);
+    parse_record(line)
+}
+
+/// Validate the same strings, numbers and nesting as Value, without building
+/// a tree. IgnoredAny also accepts out-of-range numbers and deeper nesting,
+/// which would make a malformed line count towards a Codex log's ordinals.
+struct Discard;
+
+impl<'de> DeserializeSeed<'de> for Discard {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, parser: D) -> Result<(), D::Error> {
+        parser.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Discard {
+    type Value = ();
+
+    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        while items.next_element_seed(Discard)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
+        while fields.next_key_seed(Discard)?.is_some() {
+            fields.next_value_seed(Discard)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_escaped_key_in_a_discarded_object_keeps_the_record_selective() {
+        let line = r#"{"data":{"p\u0061th":true},"ordinal":7}"#;
+        let record = select_record(line, |_, key| key == "ordinal").unwrap();
+        assert_eq!(Value::Object(record), serde_json::json!({"ordinal": 7}));
+    }
+
+    #[test]
+    fn repeating_the_same_type_does_not_restore_discarded_fields() {
+        let line = r#"{"type":"progress","data":true,"type":"progress"}"#;
+        let record = select_record(line, |_, _| false).unwrap();
+        assert_eq!(
+            Value::Object(record),
+            serde_json::json!({"type": "progress"})
+        );
+    }
+
+    #[test]
+    fn a_discarded_field_cannot_make_an_invalid_record_count() {
+        let too_deep = format!("{}null{}", "[".repeat(128), "]".repeat(128));
+        for payload in ["1e400", &too_deep] {
+            let line = format!(r#"{{"ordinal":7,"payload":{payload}}}"#);
+            assert!(parse_record(&line).is_none());
+            assert!(select_record(&line, |_, key| key == "ordinal").is_none());
+        }
+    }
 
     #[test]
     fn compact_puts_a_space_after_separators() {

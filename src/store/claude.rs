@@ -174,6 +174,17 @@ fn continued_from(record: &Map<String, Value>, own_id: &str) -> Option<String> {
     })
 }
 
+/// Title and cwd are read separately by read_meta.
+fn transcript_record(line: &str) -> Option<Map<String, Value>> {
+    crate::json::select_record(line, |kind, key| match key {
+        "sessions" => matches!(kind, None | Some("derived-from")),
+        "message" | "timestamp" | "isSidechain" | "isCompactSummary" | "isMeta" => {
+            matches!(kind, None | Some("user" | "assistant"))
+        }
+        _ => false,
+    })
+}
+
 /// What a record of the conversation says, but for a summary of earlier
 /// turns: that is told apart by where it is.
 fn events_of(record: &Map<String, Value>, detail: Detail) -> Vec<Event> {
@@ -467,7 +478,8 @@ impl Store for Claude {
         let mut follows = None;
         let mut starts_from_summary = false;
         let mut opened = false;
-        for record in JsonLines::open(log)? {
+        let mut lines = JsonLines::open(log)?;
+        while let Some(record) = lines.next_with(transcript_record) {
             let record = record?;
             let kind = str_field(&record, "type");
             // As in `went_on_from`, which reads no further than this.

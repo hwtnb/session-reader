@@ -441,6 +441,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "ruzstd",
+ "serde_core",
  "serde_json",
  "unicode-normalization",
 ]

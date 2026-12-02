@@ -185,12 +185,8 @@ impl<R: BufRead> JsonLines<R> {
             buffer: Vec::new(),
         }
     }
-}
 
-impl<R: BufRead> Iterator for JsonLines<R> {
-    type Item = Result<Map<String, Value>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    pub fn next_with<T>(&mut self, parse: impl Fn(&str) -> Option<T>) -> Option<Result<T>> {
         loop {
             self.buffer.clear();
             match self.reader.read_until(b'\n', &mut self.buffer) {
@@ -203,10 +199,18 @@ impl<R: BufRead> Iterator for JsonLines<R> {
             if line.is_empty() {
                 continue;
             }
-            if let Some(map) = parse_record(line) {
-                return Some(Ok(map));
+            if let Some(record) = parse(line) {
+                return Some(Ok(record));
             }
         }
+    }
+}
+
+impl<R: BufRead> Iterator for JsonLines<R> {
+    type Item = Result<Map<String, Value>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with(parse_record)
     }
 }
 

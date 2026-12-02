@@ -152,6 +152,18 @@ enum Base {
     Unknown,
 }
 
+/// Even a record without events may set a boundary of the shared history.
+fn transcript_record(line: &str) -> Option<Map<String, Value>> {
+    json::select_record(line, |kind, key| match key {
+        "ordinal" | "timestamp" => true,
+        "payload" => matches!(
+            kind,
+            None | Some("session_meta" | "response_item" | "event_msg")
+        ),
+        _ => false,
+    })
+}
+
 impl Log {
     /// Records of one rollout, or only those before the given ordinal.
     fn read(path: &Path, detail: Detail, before: Option<u64>) -> Result<Self> {
@@ -163,7 +175,7 @@ impl Log {
         };
         let mut seen_meta = false;
         let mut lines = JsonLines::open(path)?;
-        for record in lines.by_ref() {
+        while let Some(record) = lines.next_with(transcript_record) {
             let record = record?;
             if let Some(ordinal) = record.get("ordinal").and_then(Value::as_u64) {
                 log.next_ordinal = ordinal.saturating_add(1);
