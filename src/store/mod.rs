@@ -189,27 +189,28 @@ fn as_id_prefix(text: &str) -> Option<String> {
 }
 
 fn sniff_tool(path: &Path) -> Result<Tool> {
-    for (count, record) in JsonLines::open(path)?.enumerate() {
+    let mut lines = JsonLines::open(path)?;
+    let mut tool = None;
+    for record in lines.by_ref().take(22) {
         let record = record?;
-        if record.contains_key("step_index") {
-            return Ok(Tool::Antigravity);
-        }
-        if record.contains_key("payload")
+        tool = if record.contains_key("step_index") {
+            Some(Tool::Antigravity)
+        } else if record.contains_key("payload")
             || matches!(
                 str_field(&record, "type"),
                 "session_meta" | "response_item" | "event_msg"
             )
         {
-            return Ok(Tool::Codex);
-        }
-        if record.contains_key("sessionId") || record.contains_key("parentUuid") {
-            return Ok(Tool::Claude);
-        }
-        if count > 20 {
-            break;
-        }
+            Some(Tool::Codex)
+        } else if record.contains_key("sessionId") || record.contains_key("parentUuid") {
+            Some(Tool::Claude)
+        } else {
+            continue;
+        };
+        break;
     }
-    Err(Error::NotATranscript(path.to_path_buf()))
+    lines.finish_prefix()?;
+    tool.ok_or_else(|| Error::NotATranscript(path.to_path_buf()))
 }
 
 /// The three tools' stores.

@@ -1,10 +1,12 @@
 //! The records of a transcript: one JSON object per line.
 
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::error::Error as StdError;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
@@ -14,19 +16,16 @@ use crate::text::trim;
 /// What a transcript is read from.
 pub enum Log {
     Plain(BufReader<File>),
-    /// A compressed one, decompressed.
-    Unpacked(Cursor<Vec<u8>>),
+    Packed(BufReader<Frames>),
 }
 
 impl Log {
     fn open(path: &Path) -> Result<Self> {
-        let unreadable = |_| Error::Unreadable(path.to_path_buf());
+        let file = File::open(path).map_err(|e| read_error(path, e))?;
         if path.extension().is_some_and(|ext| ext == "zst") {
-            let packed = fs::read(path).map_err(unreadable)?;
-            let unpacked = unpack(&packed).ok_or_else(|| Error::Damaged(path.to_path_buf()))?;
-            Ok(Log::Unpacked(Cursor::new(unpacked)))
+            let frames = Frames::open(file).map_err(|e| read_error(path, e))?;
+            Ok(Log::Packed(BufReader::with_capacity(128 * 1024, frames)))
         } else {
-            let file = File::open(path).map_err(unreadable)?;
             Ok(Log::Plain(BufReader::with_capacity(1 << 20, file)))
         }
     }
@@ -36,7 +35,7 @@ impl Read for Log {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Log::Plain(file) => file.read(buffer),
-            Log::Unpacked(bytes) => bytes.read(buffer),
+            Log::Packed(frames) => frames.read(buffer),
         }
     }
 }
@@ -45,30 +44,112 @@ impl BufRead for Log {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         match self {
             Log::Plain(file) => file.fill_buf(),
-            Log::Unpacked(bytes) => bytes.fill_buf(),
+            Log::Packed(frames) => frames.fill_buf(),
         }
     }
 
     fn consume(&mut self, amount: usize) {
         match self {
             Log::Plain(file) => file.consume(amount),
-            Log::Unpacked(bytes) => bytes.consume(amount),
+            Log::Packed(frames) => frames.consume(amount),
         }
     }
 }
 
-/// Every frame of zstd data, or `None` when it is damaged or empty.
-/// `StreamingDecoder` stops after one frame.
-fn unpack(mut packed: &[u8]) -> Option<Vec<u8>> {
-    if packed.is_empty() {
-        return None;
+/// `StreamingDecoder` reads one frame. Keep the buffered source across frame
+/// boundaries, including empty frames and records split between frames.
+pub struct Frames(Option<StreamingDecoder<BufReader<File>, Box<FrameDecoder>>>);
+
+impl Frames {
+    fn open(file: File) -> io::Result<Self> {
+        let mut source = BufReader::new(file);
+        if Self::first_byte(&mut source)?.is_none() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Self::next_frame(source, Box::default())
     }
-    let mut unpacked = Vec::new();
-    while !packed.is_empty() {
-        let mut decoder = StreamingDecoder::new(&mut packed).ok()?;
-        decoder.read_to_end(&mut unpacked).ok()?;
+
+    fn first_byte(source: &mut BufReader<File>) -> io::Result<Option<u8>> {
+        loop {
+            match source.fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result.map(|bytes| bytes.first().copied()),
+            }
+        }
     }
-    Some(unpacked)
+
+    fn next_frame(mut source: BufReader<File>, mut decoder: Box<FrameDecoder>) -> io::Result<Self> {
+        loop {
+            match Self::first_byte(&mut source)? {
+                None => return Ok(Self(None)),
+                // Skippable magic numbers are 0x184D2A50 through 0x184D2A5F,
+                // little-endian. Leave ordinary frame headers for the decoder.
+                Some(0x50..=0x5f) => {}
+                Some(_) => {
+                    let frame = StreamingDecoder::new_with_decoder(source, decoder)
+                        .map_err(io::Error::other)?;
+                    return Ok(Self(Some(frame)));
+                }
+            }
+            // Borrow the source so a SkipFrame result leaves its payload readable.
+            let length = match decoder.init(&mut source) {
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => u64::from(length),
+                Err(error) => return Err(io::Error::other(error)),
+                Ok(()) => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            let skipped = io::copy(&mut source.by_ref().take(length), &mut io::sink())?;
+            if skipped != length {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+}
+
+impl Read for Frames {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(frame) = self.0.as_mut() {
+            let count = frame.read(buf)?;
+            if count != 0 || buf.is_empty() {
+                return Ok(count);
+            }
+            // The calculated checksum covers all bytes delivered by this frame.
+            if let Some(expected) = frame.decoder.get_checksum_from_data()
+                && frame.decoder.get_calculated_checksum() != Some(expected)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let (source, decoder) = self.0.take().unwrap().into_parts();
+            *self = Self::next_frame(source, decoder)?;
+        }
+        Ok(0)
+    }
+}
+
+/// A truncated frame is damaged; an OS read failure, even inside the decoder,
+/// means the file itself could not be read.
+fn read_error(path: &Path, error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::InvalidData && error.raw_os_error().is_none() {
+        return Error::Damaged(path.to_path_buf());
+    }
+    if let Some(frame) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<FrameDecoderError>())
+    {
+        let mut cause = frame.source();
+        while let Some(e) = cause {
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.raw_os_error().is_some())
+            {
+                return Error::Unreadable(path.to_path_buf());
+            }
+            cause = e.source();
+        }
+        return Error::Damaged(path.to_path_buf());
+    }
+    Error::Unreadable(path.to_path_buf())
 }
 
 /// The JSON objects of a transcript; any other line is skipped. A read that
@@ -82,6 +163,17 @@ pub struct JsonLines<R> {
 impl JsonLines<Log> {
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self::new(Log::open(path)?, path))
+    }
+
+    /// A caller that only needs a prefix must still report a damaged suffix.
+    /// Decode the remaining frames without parsing more JSON.
+    pub fn finish_prefix(self) -> Result<()> {
+        match self.reader {
+            Log::Plain(_) => Ok(()),
+            Log::Packed(mut frames) => io::copy(&mut frames, &mut io::sink())
+                .map(|_| ())
+                .map_err(|e| read_error(&self.path, e)),
+        }
     }
 }
 
@@ -104,7 +196,7 @@ impl<R: BufRead> Iterator for JsonLines<R> {
             match self.reader.read_until(b'\n', &mut self.buffer) {
                 Ok(0) => return None,
                 Ok(_) => {}
-                Err(_) => return Some(Err(Error::Unreadable(self.path.clone()))),
+                Err(e) => return Some(Err(read_error(&self.path, e))),
             }
             let text = String::from_utf8_lossy(&self.buffer);
             let line = trim(&text);
@@ -127,18 +219,20 @@ mod tests {
         struct Failing;
         impl Read for Failing {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("device error"))
+                Err(io::Error::from_raw_os_error(5))
             }
         }
-        let good = Cursor::new(b"{\"a\": 1}\n".to_vec());
+        let good = io::Cursor::new(b"{\"a\": 1}\n".to_vec());
         let path = Path::new("some.jsonl");
         let mut lines = JsonLines::new(BufReader::new(good.chain(Failing)), path);
         assert!(lines.next().unwrap().is_ok());
         assert!(matches!(lines.next(), Some(Err(Error::Unreadable(at))) if at == path));
-        // The two kinds of log read alike.
-        let mut unpacked =
-            JsonLines::new(Log::Unpacked(Cursor::new(b"x\n{\"b\": 2}".to_vec())), path);
-        assert_eq!(unpacked.next().unwrap().unwrap()["b"], 2);
-        assert!(unpacked.next().is_none());
+
+        // The decoder wraps the same file error while reading a frame header.
+        let path = Path::new("some.jsonl.zst");
+        let error = StreamingDecoder::new(Failing).err().unwrap();
+        assert!(
+            matches!(read_error(path, io::Error::other(error)), Error::Unreadable(at) if at == path)
+        );
     }
 }

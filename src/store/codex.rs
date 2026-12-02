@@ -162,7 +162,8 @@ impl Log {
             next_ordinal: 0,
         };
         let mut seen_meta = false;
-        for record in JsonLines::open(path)? {
+        let mut lines = JsonLines::open(path)?;
+        for record in lines.by_ref() {
             let record = record?;
             if let Some(ordinal) = record.get("ordinal").and_then(Value::as_u64) {
                 log.next_ordinal = ordinal.saturating_add(1);
@@ -188,6 +189,7 @@ impl Log {
                 };
             }
             if before.is_some_and(|before| log.next_ordinal > before) {
+                lines.finish_prefix()?;
                 break;
             }
             let at = time::parse(str_field(&record, "timestamp"));

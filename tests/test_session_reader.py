@@ -121,6 +121,15 @@ def compress_zst(path):
     os.remove(path)
 
 
+def zstd_frame(data, checksum=False):
+    try:
+        from compression import zstd
+    except ImportError:
+        flag = "--check" if checksum else "--no-check"
+        return subprocess.run(["zstd", "-qc", flag], input=data, stdout=subprocess.PIPE, check=True).stdout
+    return zstd.compress(data, options={zstd.CompressionParameter.checksum_flag: int(checksum)})
+
+
 def can_zst():
     try:
         from compression import zstd  # noqa: F401
@@ -913,6 +922,99 @@ class ReviewFindingTests(StoreFixture):
             os.remove(path + ".zst")
         self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
         self.assertIn("cannot decompress", err)
+
+    @unittest.skipUnless(can_zst(), "needs zstd support to build the fixture")
+    def test_compressed_rollout_frames_and_damage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            packed = os.path.join(folder, "sample.jsonl.zst")
+            target = os.path.join(folder, "out.md")
+
+            # The tool is known in the first frame; one record spans the rest.
+            first = zstd_frame(b'{"type":"session_meta","payload":{}}\n'
+                               b'{"type":"response_item","payload":{"type":"message","role":"user","content":"')
+            last = zstd_frame(b'hello"}}\n')
+            whole = first + zstd_frame(b"") + last
+            with open(packed, "wb") as handle:
+                handle.write(whole)
+            code, out, err = self.run_cli(packed, "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.user_texts(out), ["hello"])
+
+            expected = (sr.EXIT_ERROR, "", "cannot decompress %s; the file may be damaged\n" % packed)
+            for label, data in [("empty", b""), ("invalid", b"broken"), ("truncated", first[:len(first) // 2]),
+                                ("bad later frame", whole + b"broken"), ("short second frame", first + last[:-1])]:
+                with self.subTest(damage=label):
+                    with open(packed, "wb") as handle:
+                        handle.write(data)
+                    self.assertEqual(self.run_cli("resolve", packed), expected)
+                    self.assertEqual(self.run_cli(packed, "--tool", "codex", "--out", target), expected)
+                    self.assertFalse(os.path.exists(target))
+
+            with open(target, "wb") as handle:
+                handle.write(b"keep")
+            self.assertEqual(self.run_cli(packed, "--tool", "codex", "--out", target), expected)
+            with open(target, "rb") as handle:
+                self.assertEqual(handle.read(), b"keep")
+
+    @unittest.skipUnless(can_zst(), "needs zstd support to build the fixture")
+    def test_compressed_rollout_checksums_and_skippable_frames(self):
+        first = zstd_frame(b'{"type":"session_meta","payload":{}}\n', checksum=True)
+        last = zstd_frame(b'{"type":"response_item","payload":{"type":"message","role":"user","content":"hello"}}\n',
+                          checksum=True)
+        # Both ends of the skippable magic range, with empty and nonempty payloads.
+        empty = bytes.fromhex("50 2a 4d 18 00 00 00 00")
+        skip = bytes.fromhex("5f 2a 4d 18 03 00 00 00") + b"abc"
+        with tempfile.TemporaryDirectory() as folder:
+            packed = os.path.join(folder, "sample.jsonl.zst")
+            target = os.path.join(folder, "out.md")
+
+            def store(data):
+                with open(packed, "wb") as handle:
+                    handle.write(data)
+
+            store(skip + empty + first + skip + last + skip)
+            code, out, err = self.run_cli(packed, "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.user_texts(out), ["hello"])
+
+            store(skip + empty)
+            self.assertEqual(self.run_cli("resolve", packed), (sr.EXIT_ERROR, "",
+                             "%s does not look like a Claude, Codex or Antigravity transcript\n" % packed))
+            code, out, err = self.run_cli(packed, "--tool", "codex", "--stdout")
+            self.assertEqual(code, 0, err)
+            self.assertIn("- turns: all 0", out)
+
+            def corrupt_checksum(frame):
+                return frame[:-1] + bytes([frame[-1] ^ 1])
+
+            expected = (sr.EXIT_ERROR, "", "cannot decompress %s; the file may be damaged\n" % packed)
+            for label, data in [("first checksum", corrupt_checksum(first) + last),
+                                ("last checksum", first + corrupt_checksum(last)),
+                                ("short skip header", skip[:6]), ("short skip payload", first + skip[:-1])]:
+                with self.subTest(damage=label):
+                    store(data)
+                    self.assertEqual(self.run_cli("resolve", packed), expected)
+                    self.assertEqual(self.run_cli(packed, "--tool", "codex", "--out", target), expected)
+                    self.assertFalse(os.path.exists(target))
+
+            store(first + corrupt_checksum(last))
+            with open(target, "wb") as handle:
+                handle.write(b"keep")
+            self.assertEqual(self.run_cli(packed, "--tool", "codex", "--out", target), expected)
+            with open(target, "rb") as handle:
+                self.assertEqual(handle.read(), b"keep")
+
+    @unittest.skipUnless(can_zst(), "needs zstd support to build the fixture")
+    def test_compressed_parent_is_checked_past_the_shared_records(self):
+        parent = self.chain_bases[1]
+        size = os.path.getsize(parent)
+        with open(parent, "ab") as handle:
+            handle.write(b"broken")
+        try:
+            self.assertEqual(self.run_cli(CODEX_CHAIN, "--stdout"),
+                             (sr.EXIT_ERROR, "", "cannot decompress %s; the file may be damaged\n" % parent))
+        finally:
+            os.truncate(parent, size)
 
     def test_subagent_transcript_with_a_stray_main_record(self):
         path = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID, "subagents", "agent-def.jsonl")
