@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::error::Error;
-use crate::event::{Call, Conversation, Detail, Earlier, Entry, Event, ToolResult};
+use crate::event::{Call, Conversation, Detail, Earlier, Elsewhere, Entry, Event, ToolResult};
 use crate::session::{Origin, Session};
 use crate::store::Located;
 use crate::text::{char_len, one_line, thousands, trim};
@@ -497,6 +497,12 @@ fn header(located: &Located, conversation: &Conversation, shown: &str, detail: D
             format!("- continues: {} (records before {before})", log.display())
         }
         Earlier::Incomplete(what) => format!("- warning: earlier history is incomplete: {what}"),
+    }));
+    lines.extend(conversation.elsewhere.iter().map(|other| match other {
+        Elsewhere::Follows(id) => format!("- follows: {id} (earlier turns, not included here)"),
+        Elsewhere::FollowedBy(id) => {
+            format!("- followed by: {id} (later turns, not included here)")
+        }
     }));
     let gap = if conversation.is_complete() {
         ""

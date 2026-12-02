@@ -76,6 +76,15 @@ impl Event {
         )
     }
 
+    /// The same where the file holds nothing before the summary: the tool
+    /// went on in a new file.
+    pub fn starts_from_summary() -> Self {
+        Event::note(
+            "this transcript starts from a summary; the earlier turns are not in this file",
+            Detail::Dialogue,
+        )
+    }
+
     pub fn note(text: impl Into<String>, from: Detail) -> Self {
         Event::Note {
             text: text.into(),
@@ -173,12 +182,24 @@ pub enum Earlier {
     Incomplete(String),
 }
 
+/// Another session that holds a part of the same conversation. Its turns
+/// are not read: the session is only named.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Elsewhere {
+    /// The session this one went on from.
+    Follows(String),
+    /// A session that went on from this one.
+    FollowedBy(String),
+}
+
 pub struct Conversation {
     pub entries: Vec<Entry>,
     /// Every file it was read from.
     pub sources: Vec<PathBuf>,
     /// About the files other than the first, oldest first.
     pub earlier: Vec<Earlier>,
+    /// The sessions before and after this one, in that order.
+    pub elsewhere: Vec<Elsewhere>,
 }
 
 impl Conversation {
@@ -188,6 +209,7 @@ impl Conversation {
             entries,
             sources: vec![source],
             earlier: Vec::new(),
+            elsewhere: Vec::new(),
         }
     }
 

@@ -10,9 +10,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::{Kept, Query, Store, session_from_path};
+use super::{Kept, Query, Store, UUID_RE, session_from_path};
 use crate::error::{Error, Result};
-use crate::event::{Call, Conversation, Detail, Entry, Event, ToolResult, flatten_content};
+use crate::event::{
+    Call, Conversation, Detail, Elsewhere, Entry, Event, ToolResult, flatten_content,
+};
 use crate::files::{Blocked, env_or, glob, home, is_file, modified};
 use crate::json::{is_set, parse_record, str_field, text_or};
 use crate::lines::JsonLines;
@@ -127,6 +129,142 @@ fn read_meta(path: &Path) -> std::io::Result<Meta> {
         meta.custom_title = Some(value);
     }
     Ok(meta)
+}
+
+/// The id of the session a transcript holds: the one in its name, as when a
+/// session is found by its path.
+fn session_id(log: &Path) -> String {
+    let name = log
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    UUID_RE
+        .find_iter(&name)
+        .last()
+        .map_or(name.clone(), |found| found.as_str().to_lowercase())
+}
+
+/// The session a `derived-from` record says this one went on from. The
+/// record lists what the process did, oldest first, and not only this
+/// session's ancestors. A session is continued in a new file by compacting
+/// it and forking the result, so the parent is the `P` of
+/// `{"id": P, "via": "compact"}, {"id": P, "via": "fork"}`, and only where
+/// that ends the list or the start of this session comes right after it.
+fn continued_from(record: &Map<String, Value>, own_id: &str) -> Option<String> {
+    let steps: Vec<&Map<String, Value>> = record
+        .get("sessions")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_object)
+        .collect();
+    let did = |step: &Map<String, Value>, via: &str, id: &str| {
+        str_field(step, "via") == via && str_field(step, "id") == id
+    };
+    let starts_this = |step: &Map<String, Value>| {
+        str_field(step, "via") == "launch" && str_field(step, "started") == own_id
+    };
+    (1..steps.len()).rev().find_map(|index| {
+        let parent = str_field(steps[index], "id");
+        let is_parent = !parent.is_empty()
+            && parent != own_id
+            && did(steps[index], "fork", parent)
+            && did(steps[index - 1], "compact", parent)
+            && steps.get(index + 1).is_none_or(|next| starts_this(next));
+        is_parent.then(|| parent.to_string())
+    })
+}
+
+/// What a record of the conversation says, but for a summary of earlier
+/// turns: that is told apart by where it is.
+fn events_of(record: &Map<String, Value>, detail: Detail) -> Vec<Event> {
+    let content = record
+        .get("message")
+        .and_then(|message| message.get("content"));
+    // A plain string is one block of text.
+    let wrapped;
+    let blocks: &[Value] = match content {
+        Some(Value::Array(items)) => items,
+        Some(Value::String(text)) => {
+            wrapped = [json!({"type": "text", "text": text})];
+            &wrapped
+        }
+        _ => &[],
+    };
+    let blocks = blocks.iter().filter_map(Value::as_object);
+    if str_field(record, "type") == "assistant" {
+        blocks.filter_map(|block| said(block, detail)).collect()
+    } else {
+        let is_meta = is_set(record.get("isMeta"));
+        blocks
+            .filter_map(|block| received(block, is_meta, detail))
+            .collect()
+    }
+}
+
+/// Whether events are of the conversation itself and not only the harness
+/// speaking, which a transcript shows as notes.
+fn speak(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|event| !matches!(event, Event::Note { .. }))
+}
+
+/// Whether a record can be the first of the conversation itself: one of the
+/// main conversation that is a summary of earlier turns or says something.
+fn opens_conversation(record: &Map<String, Value>) -> bool {
+    matches!(str_field(record, "type"), "user" | "assistant")
+        && !is_set(record.get("isSidechain"))
+        && (is_set(record.get("isCompactSummary")) || speak(&events_of(record, Detail::Dialogue)))
+}
+
+/// The session a transcript went on from: the one its `derived-from` record
+/// names, if what it then opens with is a summary. A fork without one holds
+/// its parent's turns, so nothing of it is elsewhere.
+fn went_on_from(log: &Path, own_id: &str) -> Option<String> {
+    let mut parent = None;
+    for record in JsonLines::open(log).ok()?.map_while(|record| record.ok()) {
+        if str_field(&record, "type") == "derived-from" && parent.is_none() {
+            parent = continued_from(&record, own_id);
+        }
+        if opens_conversation(&record) {
+            return parent.filter(|_| is_set(record.get("isCompactSummary")));
+        }
+    }
+    None
+}
+
+/// Sessions in the same folder that went on from this one, by id, with their
+/// transcripts. The record that says so is at the start of a transcript, so
+/// only the transcripts that name this one there are read further.
+fn followers(log: &Path, own_id: &str) -> Vec<(String, PathBuf)> {
+    const HEAD: u64 = 8192;
+    if own_id.is_empty() {
+        return Vec::new();
+    }
+    // A bare file name has an empty parent.
+    let folder = match log.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let unreported = &mut Blocked::default();
+    let mut found = Vec::new();
+    for other in glob(folder, &["*.jsonl"], unreported) {
+        let id = session_id(&other);
+        // Opening anything but a file can wait for ever.
+        if id == own_id || !is_file(&other, unreported) {
+            continue;
+        }
+        let mut head = Vec::new();
+        let read = fs::File::open(&other).and_then(|file| file.take(HEAD).read_to_end(&mut head));
+        if read.is_ok()
+            && contains(&head, own_id.as_bytes())
+            && went_on_from(&other, &id).as_deref() == Some(own_id)
+        {
+            found.push((id, other));
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Where a session's title is when it is kept beside the transcript.
@@ -325,43 +463,42 @@ impl Store for Claude {
     fn read(&self, log: &Path, detail: Detail) -> Result<Conversation> {
         // Each event with whether it came from a sidechain record.
         let mut entries: Vec<(bool, Entry)> = Vec::new();
+        let own_id = session_id(log);
+        let mut follows = None;
+        let mut starts_from_summary = false;
+        let mut opened = false;
         for record in JsonLines::open(log)? {
             let record = record?;
             let kind = str_field(&record, "type");
+            // As in `went_on_from`, which reads no further than this.
+            if kind == "derived-from" && follows.is_none() && !opened {
+                follows = continued_from(&record, &own_id);
+            }
             if !matches!(kind, "user" | "assistant") {
                 continue;
             }
             let side = is_set(record.get("isSidechain"));
             let at = time::parse(str_field(&record, "timestamp"));
             let mut push = |event| entries.push((side, Entry { at, event }));
-            let content = record
-                .get("message")
-                .and_then(|message| message.get("content"));
-            // A plain string is one block of text.
-            let wrapped;
-            let blocks: &[Value] = match content {
-                Some(Value::Array(items)) => items,
-                Some(Value::String(text)) => {
-                    wrapped = [json!({"type": "text", "text": text})];
-                    &wrapped
+            if kind == "user" && is_set(record.get("isCompactSummary")) {
+                // The first record of the conversation itself: the tool went
+                // on in a new file.
+                if !side && !std::mem::replace(&mut opened, true) {
+                    starts_from_summary = true;
+                    push(Event::starts_from_summary());
+                } else {
+                    push(Event::compacted());
                 }
-                _ => &[],
-            };
-            let blocks = blocks.iter().filter_map(Value::as_object);
-            if kind == "assistant" {
-                blocks
-                    .filter_map(|block| said(block, detail))
-                    .for_each(push);
-            } else if is_set(record.get("isCompactSummary")) {
-                push(Event::compacted());
                 if detail == Detail::Full {
+                    let content = record
+                        .get("message")
+                        .and_then(|message| message.get("content"));
                     push(Event::note(flatten_content(content), Detail::Full));
                 }
             } else {
-                let is_meta = is_set(record.get("isMeta"));
-                blocks
-                    .filter_map(|block| received(block, is_meta, detail))
-                    .for_each(push);
+                let events = events_of(&record, detail);
+                opened |= !side && speak(&events);
+                events.into_iter().for_each(push);
             }
         }
         let main_has_conversation = entries
@@ -373,7 +510,24 @@ impl Store for Claude {
         // Otherwise this is a subagent transcript: its conversation is
         // sidechain records only, so everything is kept.
         let entries = entries.into_iter().map(|(_, entry)| entry).collect();
-        Ok(Conversation::whole(entries, log.to_path_buf()))
+        let mut conversation = Conversation::whole(entries, log.to_path_buf());
+        // A session that starts from a summary went on from another one, and
+        // only such a session is named: a plain fork holds its parent's turns.
+        if starts_from_summary {
+            conversation
+                .elsewhere
+                .extend(follows.map(Elsewhere::Follows));
+        }
+        // Their transcripts were read too, so `--out` must not replace them.
+        // Two files can hold one session, as when one is a copy.
+        for (id, other) in followers(log, &own_id) {
+            let named = Elsewhere::FollowedBy(id);
+            if !conversation.elsewhere.contains(&named) {
+                conversation.elsewhere.push(named);
+            }
+            conversation.sources.push(other);
+        }
+        Ok(conversation)
     }
 
     fn keep(&self, kept: &mut Kept) {

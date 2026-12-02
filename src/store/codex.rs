@@ -680,6 +680,7 @@ impl Store for Codex {
             entries: parts.into_iter().rev().flatten().collect(),
             sources,
             earlier,
+            elsewhere: Vec::new(),
         })
     }
 

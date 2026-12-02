@@ -1135,55 +1135,159 @@ def _claude_user_text(text, is_meta, ts, detail):
     return Ev("user", text if detail == "full" else visible, ts)
 
 
+def claude_session_id(path):
+    """The id of the session a transcript holds: the one in its name, as when
+    a session is found by its path."""
+    name = os.path.basename(path)
+    ids = UUID_RE.findall(name)
+    return ids[-1].lower() if ids else name
+
+
+def claude_continued_from(record, own_id):
+    """The session a `derived-from` record says this one went on from. The
+    record lists what the process did, oldest first, and not only this
+    session's ancestors. A session is continued in a new file by compacting
+    it and forking the result, so the parent is the P of
+    `{"id": P, "via": "compact"}, {"id": P, "via": "fork"}`, and only where
+    that ends the list or the start of this session comes right after it."""
+    steps = [step for step in as_list(record.get("sessions")) if isinstance(step, dict)]
+    for index in range(len(steps) - 1, 0, -1):
+        step, before, after = steps[index], steps[index - 1], steps[index + 1] if index + 1 < len(steps) else None
+        parent = as_str(step.get("id"))
+        starts_this = after is not None and after.get("via") == "launch" and as_str(after.get("started")) == own_id
+        if (parent and parent != own_id and step.get("via") == "fork"
+                and before.get("via") == "compact" and as_str(before.get("id")) == parent and (after is None or starts_this)):
+            return parent
+    return None
+
+
+def claude_events(record, detail):
+    """What a record of the conversation says, but for a summary of earlier
+    turns: that is told apart by where it is."""
+    ts = as_str(record.get("timestamp"))
+    content = as_dict(record.get("message")).get("content")
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else as_list(content)
+    events = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if record.get("type") == "assistant":
+            if btype == "text" and as_str(block.get("text")).strip():
+                events.append(Ev("assistant", block["text"], ts))
+            elif btype == "thinking" and as_str(block.get("thinking")).strip():
+                events.append(Ev("thinking", block["thinking"] if detail == "full" else "", ts, level=2))
+            elif btype in ("tool_use", "server_tool_use"):
+                events.append(
+                    Ev("call", summarize_input(block.get("input")), ts, text_or(block, "name", "?"),
+                       as_str(block.get("id")), raw=raw_input(block.get("input"), detail))
+                )
+        elif btype == "text":
+            event = _claude_user_text(as_str(block.get("text")), record.get("isMeta"), ts, detail)
+            if event:
+                events.append(event)
+        elif btype == "tool_result":
+            events.append(result_event(flatten_content(block.get("content")), as_str(block.get("tool_use_id")), ts, detail))
+        elif btype == "image":
+            events.append(Ev("user", "[image]", ts))
+    return events
+
+
+def claude_speak(events):
+    """Whether events are of the conversation itself and not only the harness
+    speaking, which a transcript shows as notes."""
+    return any(event.kind != "note" for event in events)
+
+
+def claude_opens_conversation(record):
+    """Whether a record can be the first of the conversation itself: one of
+    the main conversation that is a summary of earlier turns or says something."""
+    return (record.get("type") in ("user", "assistant") and not record.get("isSidechain")
+            and bool(record.get("isCompactSummary") or claude_speak(claude_events(record, "dialogue"))))
+
+
+def claude_went_on_from(path, own_id):
+    """The session a transcript went on from: the one its `derived-from`
+    record names, if what it then opens with is a summary. A fork without one
+    holds its parent's turns, so nothing of it is elsewhere."""
+    parent = None
+    try:
+        for record in iter_json_lines(path):
+            if record.get("type") == "derived-from" and parent is None:
+                parent = claude_continued_from(record, own_id)
+            if claude_opens_conversation(record):
+                return parent if record.get("isCompactSummary") else None
+    except (ReaderError, OSError):
+        pass
+    return None
+
+
+def claude_followers(path, own_id):
+    """Sessions in the same folder that went on from this one, by id, with
+    their transcripts. The record that says so is at the start of a
+    transcript, so only the transcripts that name this one there are read
+    further."""
+    folder = os.path.dirname(path) or "."  # a bare file name has no folder
+    try:
+        names = os.listdir(folder) if own_id else []
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        other, sid = os.path.join(folder, name), claude_session_id(name)
+        # Opening anything but a file can wait for ever.
+        if not wildcard("*.jsonl", name) or sid == own_id or not os.path.isfile(other):
+            continue
+        try:
+            with open(other, "rb") as handle:
+                head = handle.read(8192)
+        except OSError:
+            continue
+        if own_id.encode("utf-8", "replace") in head and claude_went_on_from(other, sid) == own_id:
+            found.append((sid, other))
+    return sorted(found)
+
+
 def parse_claude(path, detail):
+    """The events of a transcript, the header lines about the sessions before
+    and after it, and the files read."""
     events = []  # every conversational record, with whether it is sidechain traffic
+    own_id, follows, starts_from_summary, opened = claude_session_id(path), None, False, False
     for record in iter_json_lines(path):
         kind = record.get("type")
+        # As in claude_went_on_from, which reads no further than this.
+        if kind == "derived-from" and follows is None and not opened:
+            follows = claude_continued_from(record, own_id)
         if kind not in ("user", "assistant"):
             continue
-        first_new = len(events)
-        ts = as_str(record.get("timestamp"))
-        content = as_dict(record.get("message")).get("content")
-        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else as_list(content)
-        blocks = [block for block in blocks if isinstance(block, dict)]
         side = bool(record.get("isSidechain"))
-        if kind == "assistant":
-            for block in blocks:
-                btype = block.get("type")
-                if btype == "text" and as_str(block.get("text")).strip():
-                    events.append(Ev("assistant", block["text"], ts))
-                elif btype == "thinking" and as_str(block.get("thinking")).strip():
-                    events.append(Ev("thinking", block["thinking"] if detail == "full" else "", ts, level=2))
-                elif btype in ("tool_use", "server_tool_use"):
-                    events.append(
-                        Ev("call", summarize_input(block.get("input")), ts, text_or(block, "name", "?"),
-                           as_str(block.get("id")), raw=raw_input(block.get("input"), detail))
-                    )
-            events[first_new:] = [(side, event) for event in events[first_new:]]
-            continue
-        if record.get("isCompactSummary"):
-            summary = flatten_content(content)
-            events.append(Ev("note", "context compacted here; earlier turns above remain in this transcript", ts))
+        if kind == "user" and record.get("isCompactSummary"):
+            ts = as_str(record.get("timestamp"))
+            if not side and not opened:
+                # The first record of the conversation itself: the tool went on in a new file.
+                starts_from_summary = opened = True
+                new = [Ev("note", "this transcript starts from a summary; the earlier turns are not in this file", ts)]
+            else:
+                new = [Ev("note", "context compacted here; earlier turns above remain in this transcript", ts)]
             if detail == "full":
-                events.append(Ev("note", summary, ts, level=2))
-            events[first_new:] = [(side, event) for event in events[first_new:]]
-            continue
-        for block in blocks:
-            btype = block.get("type")
-            if btype == "text":
-                event = _claude_user_text(as_str(block.get("text")), record.get("isMeta"), ts, detail)
-                if event:
-                    events.append(event)
-            elif btype == "tool_result":
-                events.append(result_event(flatten_content(block.get("content")), as_str(block.get("tool_use_id")), ts, detail))
-            elif btype == "image":
-                events.append(Ev("user", "[image]", ts))
-        events[first_new:] = [(side, event) for event in events[first_new:]]
+                new.append(Ev("note", flatten_content(as_dict(record.get("message")).get("content")), ts, level=2))
+        else:
+            new = claude_events(record, detail)
+            opened = opened or (not side and claude_speak(new))
+        events += [(side, event) for event in new]
+    # A session that starts from a summary went on from another one, and only
+    # such a session is named: a plain fork holds its parent's turns.
+    history = ["- follows: %s (earlier turns, not included here)" % follows] if starts_from_summary and follows else []
+    # Their transcripts are read too, so --out must not replace them.
+    followers = claude_followers(path, own_id)
+    # Two files can hold one session, as when one is a copy.
+    history += ["- followed by: %s (later turns, not included here)" % sid for sid in dedupe(sid for sid, _ in followers)]
+    sources = [path] + [other for _, other in followers]
     main = [event for side, event in events if not side]
     if any(event.kind != "note" for event in main):
-        return main
+        return main, history, sources
     # A subagent transcript: its conversation is sidechain records only.
-    return [event for _, event in events]
+    return [event for _, event in events], history, sources
 
 
 # ---- Codex
@@ -1416,8 +1520,10 @@ def parse_antigravity(path, detail):
 def parse(session, detail):
     if session.tool == "codex":
         return parse_codex(session.path, detail)
-    parser = {"claude": parse_claude, "antigravity": parse_antigravity}[session.tool]
-    return Conversation(parser(session.path, detail), [session.path])
+    if session.tool == "claude":
+        events, history, sources = parse_claude(session.path, detail)
+        return Conversation(events, sources, history)
+    return Conversation(parse_antigravity(session.path, detail), [session.path])
 
 
 # --------------------------------------------------------------------------

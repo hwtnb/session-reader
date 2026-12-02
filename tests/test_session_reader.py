@@ -596,6 +596,112 @@ class ClaudeTests(StoreFixture):
         self.assertEqual(code, 0)
         self.assertIn("# Tokenizer refactor", out)
 
+    def test_a_session_that_went_on_in_a_new_file_names_the_other_one(self):
+        parent, child, old_form = "aaaa0001-0000-4000-8000-000000000001", "aaaa0002-0000-4000-8000-000000000002", "aaaa0003-0000-4000-8000-000000000003"
+        fork, journal, twin = "aaaa0004-0000-4000-8000-000000000004", "aaaa0005-0000-4000-8000-000000000005", "aaaa0006-0000-4000-8000-000000000006"
+        copy = "aaaa0007-0000-4000-8000-000000000007"
+        folder = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-lineage")
+        outside = os.path.join(self.root, "lineage-copies")
+
+        def said(sid, kind, text, second, **extra):
+            return dict({"type": kind, "sessionId": sid, "cwd": "/work/lineage", "timestamp": "2026-03-04T05:06:%02d.000Z" % second,
+                         "message": {"role": kind, "content": text}}, **extra)
+
+        def turns(sid, summary):
+            opening = [said(sid, "user", "Summary of the earlier turns", 1, isCompactSummary=True)] if summary else []
+            return opening + [said(sid, "user", "Go on", 2), said(sid, "assistant", "Going on.", 3)]
+
+        def derived(sid, *steps):
+            return {"type": "derived-from", "v": 1, "sessionId": sid, "sessions": [
+                {"type": "unknown", "id": None, "via": "launch", "started": other} if via == "launch"
+                else {"type": "claude_code_session", "id": other, "via": via} for other, via in steps]}
+
+        def went_on(sid, origin):
+            return [(origin, "launch"), (origin, "compact"), (origin, "fork"), (sid, "launch")]
+
+        # The record that names the parent ends past the part of a sibling
+        # that is looked at first, and the harness speaks before the summary.
+        record = derived(twin, *went_on(twin, parent))
+        line = json.dumps(record, ensure_ascii=False)
+        padding = {"type": "mode", "mode": ""}
+        padding["mode"] = "x" * (8192 - line.index(parent) - len(parent) - len(json.dumps(padding)) - 1)
+        self.assertLess(len(json.dumps(padding)) + 1 + line.index(parent) + len(parent), 8193)
+        self.assertGreater(len(json.dumps(padding)) + 1 + len(line), 8192)
+        logs = {
+            parent: turns(parent, False),
+            # Compacted, then continued in a new file; later compacted in place.
+            child: [derived(child, *went_on(child, parent))] + turns(child, True)
+            + [derived(child, *went_on(child, parent), (child, "compact")), said(child, "user", "A second summary", 4, isCompactSummary=True),
+               said(child, "user", "And on", 5), said(child, "assistant", "Done.", 6)],
+            twin: [padding, record, said(twin, "user", "harness preface", 0, isMeta=True),
+                   said(twin, "user", "<system-reminder>a notice</system-reminder>", 0)] + turns(twin, True),
+            # The record of an older client ends with the fork.
+            old_form: [derived(old_form, (child, "compact"), (child, "fork"))] + turns(old_form, True),
+            # A fork holds the turns of its parent: nothing is elsewhere,
+            # even when the parent's turns start from a summary.
+            fork: [derived(fork, (parent, "launch"), (parent, "fork"), (fork, "launch"))] + turns(fork, False),
+            copy: [derived(copy, *went_on(child, parent), (child, "fork"), (copy, "launch"))] + turns(copy, True),
+            # The record lists other things the process did; none of them made this session.
+            journal: [derived(journal, (parent, "launch"), (parent, "compact"), (parent, "fork"), (parent, "clear"), (parent, "launch"),
+                              (journal, "launch"))] + turns(journal, True),
+        }
+        for sid, records in logs.items():
+            write_jsonl(os.path.join(folder, sid + ".jsonl"), records)
+        follows = "- follows: %s (earlier turns, not included here)"
+        followed = "- followed by: %s (later turns, not included here)"
+        starts = "> [note] this transcript starts from a summary; the earlier turns are not in this file"
+        compacted = "> [note] context compacted here; earlier turns above remain in this transcript"
+
+        def about_others(out):
+            return [line for line in out.split("\n## ")[0].splitlines() if line.startswith("- follow")]
+
+        os.makedirs(outside)
+        renamed = os.path.join(outside, "export-%s.jsonl" % child)
+        kept = os.path.join(outside, parent + ".jsonl")
+        shutil.copyfile(os.path.join(folder, child + ".jsonl"), renamed)
+        # A copy beside the session it holds does not make two of it.
+        shutil.copyfile(renamed, os.path.join(folder, "export-%s.jsonl" % child))
+        shutil.copyfile(os.path.join(folder, parent + ".jsonl"), kept)
+        with open(renamed, "rb") as handle:
+            before = handle.read()
+        try:
+            shown = {sid: self.run_cli(sid, "--stdout") for sid in logs}
+            _, tail, _ = self.run_cli(child, "--tail", "1", "--stdout")
+            # Found by a path: a bare file name, and a file named otherwise.
+            _, bare, _ = self.run_cli(parent + ".jsonl", "--tool", "claude", "--stdout", cwd=folder)
+            _, by_other_name, _ = self.run_cli(renamed, "--stdout")
+            refused = self.run_cli(kept, "--out", renamed)
+            with open(renamed, "rb") as handle:
+                after = handle.read()
+        finally:
+            shutil.rmtree(folder)
+            shutil.rmtree(outside)
+        for sid, (code, _, err) in shown.items():
+            self.assertEqual(code, 0, err)
+        header = {sid: about_others(out) for sid, (_, out, _) in shown.items()}
+        self.assertEqual(header, {
+            parent: [followed % child, followed % twin],
+            child: [follows % parent, followed % old_form],
+            twin: [follows % parent],
+            old_form: [follows % child],
+            fork: [],
+            copy: [],
+            journal: [],
+        })
+        self.assertEqual(about_others(tail), header[child])
+        self.assertEqual(about_others(bare), header[parent])
+        self.assertEqual(about_others(by_other_name), [follows % parent])
+        notes = {sid: [line for line in out.splitlines() if line.startswith("> [note]")] for sid, (_, out, _) in shown.items()}
+        self.assertEqual(notes, {parent: [], child: [starts, compacted], twin: [starts], old_form: [starts], fork: [], copy: [starts],
+                                 journal: [starts]})
+        # The lines sit with the others about the transcript, before the turns.
+        lines = shown[child][1].splitlines()
+        self.assertLess(lines.index(follows % parent), lines.index(followed % old_form))
+        self.assertTrue(lines[lines.index(followed % old_form) + 1].startswith("- turns: "))
+        # A session that was read to learn it follows is not to be replaced.
+        self.assertEqual((refused[0], refused[1], after), (sr.EXIT_ERROR, "", before))
+        self.assertIn("--out points at the transcript being read", refused[2])
+
 
 class CodexTests(StoreFixture):
     @unittest.skipUnless(can_zst(), "needs zstd support to build the fixture")
