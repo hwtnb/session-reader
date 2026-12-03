@@ -1956,9 +1956,31 @@ def cmd_list(args):
     return 0
 
 
+class Once(argparse.Action):
+    """Store an option value (or True for a flag), rejecting a second occurrence."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        if not hasattr(namespace, "_given"):
+            namespace._given = set()
+        if self.dest in namespace._given:
+            raise argparse.ArgumentError(self, "cannot be used multiple times")
+        namespace._given.add(self.dest)
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+
+def unsigned_size(text):
+    """A decimal usize, as accepted by the binary."""
+    if not re.fullmatch(r"\+?[0-9]+", text):
+        raise argparse.ArgumentTypeError("expected an unsigned decimal integer")
+    digits = text.lstrip("+0") or "0"
+    maximum = 2 * sys.maxsize + 1
+    if len(digits) > len(str(maximum)) or int(digits) > maximum:
+        raise argparse.ArgumentTypeError("integer is too large")
+    return int(digits)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="session_reader.py",
+        prog="session_reader.py", allow_abbrev=False,
         description="Read local Claude Code, Codex and Antigravity sessions as Markdown. "
         "A bare reference with no subcommand is treated as `show`.",
     )
@@ -1966,38 +1988,38 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p):
-        p.add_argument("--tool", choices=TOOLS, default="", help="limit the search to one tool")
-        p.add_argument("--all", action="store_true", help="include Codex subagent threads in name searches and lists")
+        p.add_argument("--tool", action=Once, choices=TOOLS, default="", help="limit the search to one tool")
+        p.add_argument("--all", action=Once, nargs=0, default=False, help="include Codex subagent threads in name searches and lists")
 
-    show = sub.add_parser("show", help="print a session transcript")
+    show = sub.add_parser("show", allow_abbrev=False, help="print a session transcript")
     show.add_argument("ref", help="session id, local_<id>, deep link, transcript path, or session name")
     common(show)
-    show.add_argument("--detail", choices=tuple(DETAIL_LEVEL), default="dialogue",
+    show.add_argument("--detail", action=Once, choices=tuple(DETAIL_LEVEL), default="dialogue",
                       help="messages: messages and a count of tool calls; "
                            "dialogue: messages and one line per tool call (default); "
                            "tools: adds an excerpt of each tool output; full: everything, including thinking")
-    show.add_argument("--turns", default="", help="only turns N, A-B, A- or -B")
-    show.add_argument("--tail", type=int, default=0, help="only the last N turns")
-    show.add_argument("--out", default="", help="write the transcript to this file and print an index")
-    show.add_argument("--index", action="store_true", help="print the header and complete turn index without writing a transcript")
-    show.add_argument("--stdout", action="store_true", help="print everything even when it is long")
-    show.add_argument("--inline-limit", type=int, default=INLINE_LIMIT,
+    show.add_argument("--turns", action=Once, default="", help="only turns N, A-B, A- or -B")
+    show.add_argument("--tail", action=Once, type=unsigned_size, default=0, help="only the last N turns")
+    show.add_argument("--out", action=Once, default="", help="write the transcript to this file and print an index")
+    show.add_argument("--index", action=Once, nargs=0, default=False, help="print the header and complete turn index without writing a transcript")
+    show.add_argument("--stdout", action=Once, nargs=0, default=False, help="print everything even when it is long")
+    show.add_argument("--inline-limit", action=Once, type=unsigned_size, default=INLINE_LIMIT,
                       help="longer transcripts go to a file instead of stdout (default %d chars)" % INLINE_LIMIT)
     show.set_defaults(func=cmd_show)
 
-    res = sub.add_parser("resolve", help="show which session(s) a reference matches, without the transcript")
+    res = sub.add_parser("resolve", allow_abbrev=False, help="show which session(s) a reference matches, without the transcript")
     res.add_argument("ref")
     common(res)
-    res.add_argument("--json", action="store_true")
+    res.add_argument("--json", action=Once, nargs=0, default=False)
     res.set_defaults(func=cmd_resolve)
 
-    lst = sub.add_parser("list", help="list recent sessions")
+    lst = sub.add_parser("list", allow_abbrev=False, help="list recent sessions")
     common(lst)
-    lst.add_argument("--query", default="", help="substring of the session name")
-    lst.add_argument("--cwd", default="", help="substring of the working directory")
-    lst.add_argument("--since", default="", help="updated on or after YYYY-MM-DD")
-    lst.add_argument("--limit", type=int, default=20)
-    lst.add_argument("--json", action="store_true")
+    lst.add_argument("--query", action=Once, default="", help="substring of the session name")
+    lst.add_argument("--cwd", action=Once, default="", help="substring of the working directory")
+    lst.add_argument("--since", action=Once, default="", help="updated on or after YYYY-MM-DD")
+    lst.add_argument("--limit", action=Once, type=unsigned_size, default=20)
+    lst.add_argument("--json", action=Once, nargs=0, default=False)
     lst.set_defaults(func=cmd_list)
     return parser
 

@@ -822,8 +822,11 @@ class MessageAndIndexTests(StoreFixture):
 
     def test_index_matches_selected_transcript_without_writing_it(self):
         folder = os.path.join(self.env["TMPDIR"], "session-reader")
-        for selection in (("--tail", "2"), ("--turns", "2-3"), ("--turns", "99")):
-            args = (AGY_ID, "--detail", "messages", *selection)
+        for detail, selection in (
+            ("messages", ("--tail", "2")), ("messages", ("--turns", "2-3")), ("messages", ("--turns", "99")),
+            ("tools", ("--turns", "1-2")), ("full", ("--turns", "1-2")),
+        ):
+            args = (AGY_ID, "--detail", detail, *selection)
             code, document, err = self.run_cli(*args, "--stdout")
             self.assertEqual((code, err), (0, ""))
             code, report, err = self.run_cli(*args, "--index", "--inline-limit", "0", "--out", "")
@@ -2296,6 +2299,30 @@ class ValueTests(StoreFixture):
 
 
 class ArgumentTests(StoreFixture):
+    def test_option_names_must_be_complete_and_given_once(self):
+        target = os.path.join(self.root, "report.md")
+        for args in (
+            (CLAUDE_ID, "--index", "--out", target, "--out", ""),
+            (CLAUDE_ID, "--index", "--index"), (CLAUDE_ID, "--stdout", "--stdout"),
+            (CLAUDE_ID, "--out", target, "--out=" + target),
+            (CLAUDE_ID, "--i", "99999"), (CLAUDE_ID, "--in", "99999"), (CLAUDE_ID, "--det", "full"),
+            ("resolve", CLAUDE_ID, "--js"), ("resolve", CLAUDE_ID, "--json", "--json"),
+            ("list", "--que=token"), ("list", "--query=", "--query", "token"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cli(*args)[:2], (2, ""))
+        self.assertFalse(os.path.exists(target))
+
+    def test_numeric_options_take_unsigned_decimal_integers(self):
+        maximum = str(2 * sys.maxsize + 1)
+        for args, option in [((CLAUDE_ID, "--index"), "--inline-limit"), ((CLAUDE_ID,), "--tail"), (("list",), "--limit")]:
+            for value in ("-1", "-0", "1_0", "１２", " 1", str(int(maximum) + 1)):
+                with self.subTest(option=option, value=value):
+                    self.assertEqual(self.run_cli(*args, option + "=" + value)[:2], (2, ""))
+            for value in ("0", "+01", maximum):
+                with self.subTest(option=option, value=value):
+                    self.assertEqual(self.run_cli(*args, option, value)[0], 0)
+
     def test_arguments_that_are_not_utf8_are_refused(self):
         bad = "\udcff"  # how the byte 0xFF is passed on to a process
         here = os.path.join(self.env["TMPDIR"], "arguments")
