@@ -24,3 +24,6 @@ libc = "0.2"
 
 [lints.clippy]
 mod_module_files = "warn"
+
+[profile.release]
+strip = true
