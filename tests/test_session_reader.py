@@ -544,6 +544,23 @@ class StoreFixture(unittest.TestCase):
 
 
 class ClaudeTests(StoreFixture):
+    def test_copies_with_the_same_id_and_mtime_keep_both_projects_in_order(self):
+        sid = "88888888-8888-4888-8888-888888888883"
+        projects = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects")
+        copies = ["-work-copy-b", "-work-copy-a"]
+        for project in copies:
+            folder = os.path.join(projects, project)
+            path = os.path.join(folder, sid + ".jsonl")
+            write_jsonl(path, [{"type": "custom-title", "customTitle": project}])
+            self.addCleanup(shutil.rmtree, folder)
+            os.utime(path, (1_900_000_000, 1_900_000_000))
+        expected = [name for name in os.listdir(projects) if name in copies]
+        for args, status in [(("list", "--query", "work-copy"), 0), (("resolve", sid), sr.EXIT_AMBIGUOUS)]:
+            code, out, err = self.run_cli(*args, "--tool", "claude", "--json")
+            self.assertEqual((code, err), (status, ""))
+            rows = json.loads(out) if args[0] == "list" else json.loads(out)["sessions"]
+            self.assertEqual([(row["id"], row["title"]) for row in rows], [(sid, name) for name in expected])
+
     def test_reads_by_id_with_dialogue_defaults(self):
         code, out, _ = self.run_cli(CLAUDE_ID)
         self.assertEqual(code, 0)
@@ -1059,18 +1076,31 @@ class ReviewFindingTests(StoreFixture):
                 os.chmod(target, mode)
                 try:
                     listed = self.run_cli("list", "--query", "Closed title", "--json")
+                    after = self.run_cli("list", "--tool", "claude", "--since", "9999-12-31", "--json")
                     by_name = self.run_cli("resolve", "Closed title")
                     by_id = self.run_cli("resolve", hidden, "--json")
                 finally:
                     os.chmod(target, 0o700)
                 warning = "session-reader: cannot read %s; the list may be incomplete\n" % named
                 self.assertEqual(listed, (0, "[]\n", warning))
+                self.assertEqual(after, (0, "[]\n", warning))
                 self.assertEqual((by_name[0], by_name[1]), (sr.EXIT_ERROR, ""))
                 self.assertIn("cannot read " + named, by_name[2])
                 if named == log:  # found by its file name, which is all that is known of it
                     self.assertEqual([s["id"] for s in json.loads(by_id[1])["sessions"]], [hidden])
                 else:
                     self.assertEqual((by_id[0], by_id[1]), (sr.EXIT_ERROR, ""))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_claude_id_miss_reports_an_unreadable_desktop_folder(self):
+        folder = os.path.join(self.env["SESSION_READER_CLAUDE_DESKTOP_DIR"], "claude-code-sessions", "acct")
+        os.chmod(folder, 0)
+        try:
+            code, out, err = self.run_cli("resolve", "99999999-9999-4999-8999-99999999999b", "--tool", "claude")
+        finally:
+            os.chmod(folder, 0o700)
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("cannot read " + folder, err)
 
     def test_out_must_not_be_the_transcript(self):
         path = self.brain(AGY_ID)
@@ -1331,6 +1361,47 @@ class ReviewFindingTests(StoreFixture):
         command = [BIN] if BIN else [sys.executable, SCRIPT]
         done = subprocess.run(command + argv, capture_output=True, encoding="utf-8", cwd=cwd, preexec_fn=prepare)
         return done.returncode, done.stdout, done.stderr
+
+    @unittest.skipIf(os.name == "nt", "needs a file descriptor limit")
+    def test_claude_titles_under_a_low_file_descriptor_limit(self):
+        try:
+            import resource
+        except ImportError:
+            self.skipTest("needs resource limits")
+        if not hasattr(resource, "RLIMIT_NOFILE"):
+            self.skipTest("needs RLIMIT_NOFILE")
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (8, 8))
+
+        projects = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects")
+        with tempfile.TemporaryDirectory(dir=projects) as folder:
+            titles = {}
+            padding = b'{"type":"ignored","text":"' + b'x' * (1 << 20) + b'"}\n'
+            for n in range(48):
+                sid = "88888888-0000-4000-8000-%012d" % n
+                title = "Limited descriptors %02d" % n
+                titles[sid] = title
+                path = os.path.join(folder, sid + ".jsonl")
+                write_jsonl(path, [{"type": "custom-title", "customTitle": title if n % 2 else "Earlier title"}])
+                with open(path, "ab") as handle:
+                    handle.write(padding)
+                if n % 2 == 0:
+                    write_jsonl(os.path.join(folder, sid, "custom-title.json"), [{"customTitle": title}])
+
+            try:
+                code, out, err = self.run_process(
+                    ["list", "--tool", "claude", "--query", "Limited descriptors", "--limit", "0", "--json"],
+                    folder, limit)
+            except subprocess.SubprocessError as exc:
+                self.skipTest("cannot set the child file descriptor limit: %s" % exc)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual({s["id"]: s["title"] for s in json.loads(out)}, titles)
+
+            sid = "88888888-0000-4000-8000-000000000024"
+            code, out, err = self.run_process(["resolve", titles[sid], "--tool", "claude", "--json"], folder, limit)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [sid])
 
     @unittest.skipIf(os.name == "nt", "needs resource limits")
     def test_out_that_runs_out_of_space_leaves_nothing_behind(self):
@@ -2272,9 +2343,10 @@ class ListTests(StoreFixture):
         folder = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-midnight")
         self.addCleanup(shutil.rmtree, folder)
         midnight = int(time.mktime((2031, 5, 7, 0, 0, 0, 0, 0, -1)))
-        for sid, moment in ((before, midnight - 1), (on, midnight)):
+        # Transcript timestamps fall on the other side of the cutoff from the file mtimes.
+        for sid, moment, stamp in [(before, midnight - 1, "2032-01-01T00:00:00Z"), (on, midnight, "2030-01-01T00:00:00Z")]:
             path = os.path.join(folder, sid + ".jsonl")
-            write_jsonl(path, [{"type": "user", "sessionId": sid, "message": {"role": "user", "content": "x"}}])
+            write_jsonl(path, [{"type": "user", "sessionId": sid, "timestamp": stamp, "message": {"role": "user", "content": "x"}}])
             os.utime(path, ns=(moment * 10**9, moment * 10**9))
 
         def listed(*since):

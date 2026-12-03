@@ -44,12 +44,17 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 /// When a file was last written; `None` when that cannot be told.
 pub fn modified(path: &Path) -> Option<Time> {
-    let since_epoch = fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()?
+    try_modified(path).ok().flatten()
+}
+
+pub fn try_modified(path: &Path) -> std::io::Result<Option<Time>> {
+    let modified = fs::metadata(path)?.modified()?;
+    Ok(modified
         .duration_since(UNIX_EPOCH)
-        .ok()?;
-    time::from_nanos(i64::try_from(since_epoch.as_nanos()).unwrap_or(i64::MAX))
+        .ok()
+        .and_then(|since_epoch| {
+            time::from_nanos(i64::try_from(since_epoch.as_nanos()).unwrap_or(i64::MAX))
+        }))
 }
 
 /// Whether a name matches a pattern whose only wildcard is `*`. As in a

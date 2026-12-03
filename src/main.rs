@@ -243,12 +243,17 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
 }
 
 fn cmd_list(args: &ListArgs, stores: &Stores) -> Outcome {
-    let (mut sessions, blocked) = stores.list(args.scope.tool, args.scope.all);
+    let date = given(&args.since);
+    let since = date.and_then(time::local_midnight);
+    let (mut sessions, blocked) = stores.list(args.scope.tool, args.scope.all, since);
     for folder in blocked.folders() {
         error::warn(format_args!(
             "cannot read {}; the list may be incomplete",
             folder.display()
         ));
+    }
+    if date.is_some() && since.is_none() {
+        return Err(Error::Since);
     }
     if let Some(query) = given(&args.query) {
         let wanted = norm(query);
@@ -257,10 +262,6 @@ fn cmd_list(args: &ListArgs, stores: &Stores) -> Outcome {
     if let Some(cwd) = given(&args.cwd) {
         let wanted = cwd.to_lowercase();
         sessions.retain(|session| session.in_cwd(&wanted));
-    }
-    if let Some(since) = given(&args.since) {
-        let since = time::local_midnight(since).ok_or(Error::Since)?;
-        sessions.retain(|session| session.updated_or_epoch() >= since);
     }
     sort_newest_first(&mut sessions);
     let total = sessions.len();

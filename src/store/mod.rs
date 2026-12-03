@@ -26,6 +26,7 @@ use crate::json::str_field;
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session, Tool, sort_newest_first};
 use crate::text::{norm, trim};
+use crate::time::Time;
 
 use antigravity::Antigravity;
 use claude::Claude;
@@ -101,6 +102,8 @@ struct Query<'a> {
     id_prefix: &'a str,
     /// Whether Codex subagent threads are wanted when no id is given.
     subagents: bool,
+    /// Earliest update wanted by list. Older logs need no names.
+    since: Option<Time>,
 }
 
 /// What every tool's store can do. Each is a type of its own and is called
@@ -232,13 +235,22 @@ impl Stores {
 
     /// Sessions of one tool or of all, with the folders that could not be
     /// entered: what was found is listed all the same.
-    pub fn list(&self, only: Option<Tool>, subagents: bool) -> (Vec<Session>, Blocked) {
+    pub fn list(
+        &self,
+        only: Option<Tool>,
+        subagents: bool,
+        since: Option<Time>,
+    ) -> (Vec<Session>, Blocked) {
         let query = Query {
             id_prefix: "",
+            since,
             subagents,
         };
         let mut blocked = Blocked::default();
-        let sessions = self.sessions(only, query, &mut blocked);
+        let mut sessions = self.sessions(only, query, &mut blocked);
+        if let Some(since) = since {
+            sessions.retain(|session| session.updated_or_epoch() >= since);
+        }
         (sessions, blocked)
     }
 
@@ -311,6 +323,7 @@ impl Stores {
         let by_id = |id_prefix: &str, only, blocked: &mut Blocked| {
             let query = Query {
                 id_prefix,
+                since: None,
                 subagents,
             };
             self.sessions(only, query, blocked)
@@ -544,8 +557,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(&error, Error::NoMatch(reference) if reference == "no such session"));
         assert_eq!(error.exit(), Exit::NotFound);
-        assert_eq!(stores.list(None, false).0.len(), 2);
-        assert_eq!(stores.list(Some(Tool::Antigravity), false).0.len(), 0);
+        assert_eq!(stores.list(None, false, None).0.len(), 2);
+        assert_eq!(stores.list(Some(Tool::Antigravity), false, None).0.len(), 0);
     }
 
     #[test]

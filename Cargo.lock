@@ -438,6 +438,7 @@ dependencies = [
  "clap",
  "jiff",
  "libc",
+ "memchr",
  "regex",
  "rusqlite",
  "ruzstd",

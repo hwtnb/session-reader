@@ -573,6 +573,12 @@ impl Store for Codex {
         match Self::threads_in_index(&con, query) {
             Ok(mut sessions) => {
                 if !query.id_prefix.is_empty() {
+                    // An indexed exact ID already accounts for every rollout of that thread.
+                    if UUID_FULL_RE.is_match(query.id_prefix)
+                        && sessions.iter().any(|session| session.id == query.id_prefix)
+                    {
+                        return sessions;
+                    }
                     // Threads the index has not caught up with still count,
                     // or a prefix could look unique when it is not.
                     let unindexed: Vec<Session> = self
