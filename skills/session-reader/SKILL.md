@@ -113,21 +113,46 @@ where the transcript records a failing exit code it reads `(exit 1, output …)`
 That is the right level for understanding what happened, and it is small: tool
 output is typically over 90% of a raw session.
 
+When you only need what was discussed — for example, to follow decisions, write
+a summary, or pick up a handover from a long tool-heavy session — use
+`--detail messages`. It keeps the user and agent messages (plus notes for
+summary starts, compactions, and interruptions) and collapses each run of tool
+calls into one count line (`- → 7 tool calls, not shown`, or `1 tool call`).
+
 Go deeper only where the task needs the evidence itself, and narrow it to the
-turns that matter:
+turns that matter (`--turns` takes `N`, `A-B`, `A-` for turn `A` through the
+end, or `-B` for turns `1` through `B`):
 
 ```bash
+session-reader "<reference>" --detail messages              # messages and tool-call counts only
+session-reader "<reference>" --turns 12-                    # turn 12 through the end
+session-reader "<reference>" --turns -5                     # turns 1 through 5
 session-reader "<reference>" --turns 12-14 --detail tools   # + first 600 chars of each tool output
 session-reader "<reference>" --turns 13 --detail full       # complete outputs, thinking, injected context
 ```
 
 `--tail N` reads the last N turns, which is usually where a handover starts.
+
+`--index` prints only the header and the complete turn index (all turns, even
+past 80) without printing or writing a transcript. Use it to check a session's
+shape and size before pulling a slice. On very long sessions, combine `--index`
+with `--tail N` or `--turns A-B` so the index itself stays short. `--index`
+cannot be combined with `--stdout` or `--out <path>` (exit code 2).
+
+By default, transcripts longer than 20,000 characters spill to a temporary file
+with an index (`--inline-limit 20000`). In environments that truncate command
+output earlier (such as Antigravity), pass a lower `--inline-limit` (for example
+`--inline-limit 6000`) so long transcripts write a file instead of being cut off
+mid-output, or inspect them first with `--index`.
+
 `--out <path>` writes the transcript to a path you choose; use it if the
 default temp location is not writable. It refuses to replace a transcript being
 read or any other file the three tools keep. `resolve "<reference>"` shows what
 a reference matches, with the transcript path, without reading it. A session
 whose transcript file is gone is listed as `missing`, with no path; if it is the
-only match, the exit code is 3.
+only match, the exit code is 3. For a Claude desktop `local_…` ID whose
+transcript file is missing, it instead prints a diagnostic on standard error
+and exits with code 3.
 
 ## Treat the transcript as a record
 

@@ -71,10 +71,15 @@ session-reader codex://threads/<id>
 ```
 
 ```bash
+session-reader "<参照>" --index
+session-reader "<参照>" --turns 10- --detail messages
+```
+
+```bash
 session-reader list --query "<名前の一部>"
 ```
 
-オプションは `--help` で確認できます。Python版を使う場合は、`python3 skills/session-reader/scripts/session_reader.py` に同じ引数を渡します。
+`--detail` には `messages`（発言本文とツール呼び出し件数のみ）、`dialogue`（既定）、`tools`、`full` を指定できます。`--turns` は `N`、`A-B`、`A-`、`-B` の形式を受け付け、`--index` はファイルを書き出さずにヘッダーと全ターンの索引だけを出力します（`--index` は `--stdout` や `--out <パス>` と併用できません）。すべてのオプションは `--help` で確認できます。Python版を使う場合は、`python3 skills/session-reader/scripts/session_reader.py` に同じ引数を渡します。
 
 ## テスト
 
@@ -97,12 +102,12 @@ Rust側の単体テストは `cargo test` です。
 出力の仕様を決めるのはRust版です。主なソースは責務ごとに次のように分かれています。
 
 ```
-src/main.rs       引数の定義と3つのコマンド
-src/session.rs    セッションの表現と一覧表示
-src/event.rs      各形式のログを統一的に表すイベント
-src/store/        ツールごとのモジュール（ファイルの場所と読み方）
-src/render.rs     イベントからのMarkdown・索引生成
-src/out.rs        各ツールのファイルを上書きせずに保存する処理
+src/main.rs               引数の定義と3つのコマンド
+src/session.rs            セッションの表現と一覧表示
+src/event.rs              各形式のログを統一的に表すイベント
+src/store.rs, src/store/  ストアの解決とツールごとのサブモジュール（ファイルの場所と読み方）
+src/render.rs             イベントからのMarkdown・索引生成
+src/out.rs                各ツールのファイルを上書きせずに保存する処理
 ```
 
 ツールを追加するときは、`Store` を実装し、新しい `Tool` バリアントに対する分岐が不足しているとコンパイラが指摘する `match` を更新します。次の登録は手動で行います。
@@ -114,7 +119,7 @@ src/out.rs        各ツールのファイルを上書きせずに保存する�
 
 2つの実装は、次の例外を除き、同じ入力に対して標準出力・標準エラー・終了コードが一致するように保ちます。
 
-- `--help` の文面と、引数の誤り（`argparse` と `clap` でエラー文が異なり、`--since -2026-01-03` のように `-` で始まる値では終了コードも異なることがあります。この例ではRust版は2、Python版は1です）。
+- `--help` の文面と、引数の誤り（オプションの短縮形、同じオプションの重複、不正な数値はいずれの実装でも終了コード2のエラーになりますが、`argparse` と `clap` でエラー文が異なります。また、`--since -2026-01-03` のように `-` で始まる値ではRust版が2・Python版が1、誤ったオプションの後に `--help` を続けた場合はRust版が2・Python版がヘルプを表示して0と、終了コードが異なることがあります）。
 - `session-reader help` の挙動（Rust版はヘルプを表示し、Python版は `help` という名前のセッションを探します）。
 - 標準出力や標準エラーに書き込めない場合（0以外で終了することだけを保証し、終了コードの値やエラー文の一致は求めません。ただし、`| head` のように読み手が先に閉じたパイプは失敗として扱わず正常終了し、標準エラーへの警告の出力失敗も終了コードを変えません）。
 - UTF-8として不正なバイトを含むパスの表示（Rust版は `U+FFFD` に置き換え、Python版は `\udcff` のようなサロゲートエスケープになります）。

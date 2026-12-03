@@ -71,10 +71,15 @@ session-reader codex://threads/<id>
 ```
 
 ```bash
+session-reader "<reference>" --index
+session-reader "<reference>" --turns 10- --detail messages
+```
+
+```bash
 session-reader list --query "<part of the name>"
 ```
 
-`--help` lists the options. For the Python implementation, pass the same arguments to `python3 skills/session-reader/scripts/session_reader.py`.
+`--detail` accepts `messages` (prose plus a count of tool calls), `dialogue` (default), `tools`, and `full`. `--turns` accepts `N`, `A-B`, `A-`, or `-B`, and `--index` prints the header and complete turn index without writing a file (`--index` cannot be combined with `--stdout` or `--out <path>`). `--help` lists all options. For the Python implementation, pass the same arguments to `python3 skills/session-reader/scripts/session_reader.py`.
 
 ## Tests
 
@@ -97,12 +102,12 @@ The Rust unit tests run with `cargo test`.
 The Rust implementation defines the output. Its main modules are organized by responsibility:
 
 ```
-src/main.rs       arguments and the three commands
-src/session.rs    session data and listing
-src/event.rs      common events every transcript format is parsed into
-src/store/        one module per tool (file locations and readers)
-src/render.rs     Markdown and index rendering from events
-src/out.rs        safe transcript output that never replaces tool files
+src/main.rs               arguments and the three commands
+src/session.rs            session data and listing
+src/event.rs              common events every transcript format is parsed into
+src/store.rs, src/store/  store lookup and one submodule per tool (file locations and readers)
+src/render.rs             Markdown and index rendering from events
+src/out.rs                safe transcript output that never replaces tool files
 ```
 
 To add a tool, implement `Store` and handle the new `Tool` variant wherever the compiler reports a missing match arm. The following registrations need a manual update.
@@ -114,7 +119,7 @@ To add a tool, implement `Store` and handle the new `Tool` variant wherever the 
 
 For the same input, the two implementations must agree on standard output, standard error, and the exit code, with the following exceptions:
 
-- `--help` text and invalid arguments (`argparse` and `clap` differ in error messages, and can also differ in exit code when an option value starts with `-`, such as `--since -2026-01-03`, where Rust exits 2 and Python exits 1).
+- `--help` text and invalid arguments: both implementations reject abbreviated options, repeated options, and invalid counts with exit code 2, but `argparse` and `clap` differ in error messages. Exit codes can also differ when an option value starts with `-` (such as `--since -2026-01-03`, where Rust exits 2 and Python exits 1) or when an invalid option is followed by `--help` (Rust exits 2; Python prints help and exits 0).
 - `session-reader help`: the Rust implementation prints help, while the Python implementation looks for a session named `help`.
 - Write failures on standard output or standard error: only a non-zero exit is guaranteed; the exact exit code and error message need not match. Exceptions: a broken pipe where the reader closes first (as with `| head`) is not treated as a failure and exits normally, and failing to write a warning to standard error does not change the exit code.
 - Paths containing non-UTF-8 bytes: the Rust implementation replaces invalid bytes with `U+FFFD`, while the Python implementation prints surrogate escapes such as `\udcff`.
