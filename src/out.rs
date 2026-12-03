@@ -19,6 +19,8 @@ use crate::text::fnv1a;
 /// What becomes of a transcript.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
+    /// Only the header and turn index are printed.
+    Index,
     /// Written to the file named with `--out`.
     File(PathBuf),
     /// Printed, however long (`--stdout`).

@@ -21,6 +21,8 @@ const NOTE_SUMMARY: usize = 300;
 /// How much of a session is shown. Each level adds to the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Detail {
+    /// Messages and a count of tool calls
+    Messages,
     /// Messages and one line per tool call
     Dialogue,
     /// Adds an excerpt of each tool output
@@ -32,6 +34,7 @@ pub enum Detail {
 impl Detail {
     pub fn as_str(self) -> &'static str {
         match self {
+            Detail::Messages => "messages",
             Detail::Dialogue => "dialogue",
             Detail::Tools => "tools",
             Detail::Full => "full",
@@ -42,7 +45,7 @@ impl Detail {
     pub fn summarized(self, text: &str) -> String {
         match self {
             Detail::Full => text.to_string(),
-            Detail::Dialogue | Detail::Tools => one_line(text, NOTE_SUMMARY),
+            Detail::Messages | Detail::Dialogue | Detail::Tools => one_line(text, NOTE_SUMMARY),
         }
     }
 }
@@ -72,7 +75,7 @@ impl Event {
     pub fn compacted() -> Self {
         Event::note(
             "context compacted here; earlier turns above remain in this transcript",
-            Detail::Dialogue,
+            Detail::Messages,
         )
     }
 
@@ -81,7 +84,7 @@ impl Event {
     pub fn starts_from_summary() -> Self {
         Event::note(
             "this transcript starts from a summary; the earlier turns are not in this file",
-            Detail::Dialogue,
+            Detail::Messages,
         )
     }
 
@@ -154,7 +157,7 @@ impl ToolResult {
             call: some_id(call),
             chars: char_len(text),
             text: match detail {
-                Detail::Dialogue => None,
+                Detail::Messages | Detail::Dialogue => None,
                 Detail::Tools => Some(take_chars(text, RESULT_EXCERPT).to_string()),
                 Detail::Full => Some(text.to_string()),
             },

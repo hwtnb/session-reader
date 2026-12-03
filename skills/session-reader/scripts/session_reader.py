@@ -39,7 +39,7 @@ ID_PREFIX_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f-]*)?", re.I)
 SCHEME_TOOL = {"codex": "codex", "claude": "claude", "antigravity": "antigravity", "gemini": "antigravity"}
 
 EXIT_ERROR, EXIT_AMBIGUOUS, EXIT_NOT_FOUND = 1, 2, 3
-DETAIL_LEVEL = {"dialogue": 0, "tools": 1, "full": 2}
+DETAIL_LEVEL = {"messages": 0, "dialogue": 0, "tools": 1, "full": 2}
 RESULT_EXCERPT = 600
 CALL_SUMMARY = 200
 VERSION = "0.1.0"  # keep in step with Cargo.toml
@@ -1007,7 +1007,7 @@ class Ev:
     name: str = ""  # tool name, for calls
     call_id: str = ""
     size: int = 0  # full length of a result, kept even when its text is not
-    level: int = 0  # lowest detail level that shows it: 0 dialogue, 1 tools, 2 full
+    level: int = 0  # visibility: 0 messages/dialogue, 1 tools, 2 full
     raw: str = ""  # complete call input, kept at full detail only
     exit_code: object = None  # of a result, when the transcript records one
 
@@ -1572,6 +1572,12 @@ def render_turn(number, events, detail, results, called):
         if event.kind == "thinking":
             blocks.append(("text", "> [thinking] " + event.text.strip().replace("\n", "\n> ")))
         elif event.kind == "call":
+            if detail == "messages":
+                if blocks and blocks[-1][0] == "count":
+                    blocks[-1] = ("count", blocks[-1][1] + 1)
+                else:
+                    blocks.append(("count", 1))
+                continue
             line = "- → %s: %s" % (event.name, event.text)
             result = results.get(event.call_id) if event.call_id else None
             if level == 0:
@@ -1599,6 +1605,8 @@ def render_turn(number, events, detail, results, called):
     out = title + (" — " + stamp if stamp else "")
     previous = "text"
     for kind, text in blocks:
+        if kind == "count":
+            text = "- → %s tool %s, not shown" % (format(text, ","), "call" if text == 1 else "calls")
         out += ("\n" if kind == "call" and previous == "call" else "\n\n") + text
         previous = kind
     return out
@@ -1848,6 +1856,16 @@ def cmd_show(args):
     session = resolve_one(args.ref, args.tool, args.all)
     header, sections, sources = build_document(session, args.detail, turns, args.tail)
     document, index = assemble(header, sections)
+    if args.index:
+        print(header)
+        print()
+        print("Index only (%s chars, %d lines); no transcript was printed or written." %
+              (format(len(document), ","), document.count("\n")))
+        print("Re-run without --index to read it: add --turns A-B / --tail N for a slice, or --out <path> for a file.")
+        print()
+        print("## Index")
+        print("\n".join(index))
+        return 0
     if not args.out and (args.stdout or len(document) <= args.inline_limit):
         sys.stdout.write(document)
         return 0
@@ -1955,11 +1973,13 @@ def build_parser():
     show.add_argument("ref", help="session id, local_<id>, deep link, transcript path, or session name")
     common(show)
     show.add_argument("--detail", choices=tuple(DETAIL_LEVEL), default="dialogue",
-                      help="dialogue: messages and one line per tool call (default); "
+                      help="messages: messages and a count of tool calls; "
+                           "dialogue: messages and one line per tool call (default); "
                            "tools: adds an excerpt of each tool output; full: everything, including thinking")
     show.add_argument("--turns", default="", help="only turns N, A-B, A- or -B")
     show.add_argument("--tail", type=int, default=0, help="only the last N turns")
     show.add_argument("--out", default="", help="write the transcript to this file and print an index")
+    show.add_argument("--index", action="store_true", help="print the header and complete turn index without writing a transcript")
     show.add_argument("--stdout", action="store_true", help="print everything even when it is long")
     show.add_argument("--inline-limit", type=int, default=INLINE_LIMIT,
                       help="longer transcripts go to a file instead of stdout (default %d chars)" % INLINE_LIMIT)
@@ -2011,7 +2031,10 @@ def main(argv=None):
     if argv and argv[0] not in ("show", "resolve", "list", "-h", "--help", "-V", "--version"):
         argv.insert(0, "show")
     try:
-        args = build_parser().parse_args(argv)
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if args.func == cmd_show and args.index and (args.stdout or args.out):
+            parser.error("--index cannot be combined with --stdout or --out <path>")
     except SystemExit as stop:  # --help, --version, or a usage error
         write(sys.stderr, "")  # what argparse has left in the buffer
         return finish("", stop.code)

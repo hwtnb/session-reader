@@ -252,7 +252,7 @@ fn events(kind: &str, payload: Option<&Value>, detail: Detail) -> Vec<Event> {
         let reason = text_or(fields, "reason", "interrupted");
         events.push(Event::note(
             format!("turn aborted ({reason})"),
-            Detail::Dialogue,
+            Detail::Messages,
         ));
     }
     if kind != "response_item" {

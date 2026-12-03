@@ -734,7 +734,7 @@ fn typed(text: &str, is_meta: bool, detail: Detail) -> Option<Event> {
         LazyLock::new(|| Regex::new(r"(?s)<command-args>(.*?)</command-args>").unwrap());
     let stripped = trim_start(text);
     if stripped.starts_with("[Request interrupted") {
-        return Some(Event::note(stripped, Detail::Dialogue));
+        return Some(Event::note(stripped, Detail::Messages));
     }
     if is_meta {
         return Some(Event::note(text, Detail::Full));

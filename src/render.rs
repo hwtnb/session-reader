@@ -168,6 +168,7 @@ enum Block {
     /// A tool call on one line; those that follow one another are not set
     /// apart by a blank line.
     CallLine(String),
+    CallCount(usize),
     Paragraph(String),
 }
 
@@ -275,8 +276,16 @@ impl Turn<'_> {
             }
             Event::Call(call) => {
                 self.says(Role::Assistant);
-                let block = self.call(call);
-                self.blocks.push(block);
+                if self.detail == Detail::Messages {
+                    if let Some(Block::CallCount(count)) = self.blocks.last_mut() {
+                        *count += 1;
+                    } else {
+                        self.blocks.push(Block::CallCount(1));
+                    }
+                } else {
+                    let block = self.call(call);
+                    self.blocks.push(block);
+                }
             }
         }
     }
@@ -339,6 +348,13 @@ impl Turn<'_> {
         let mut after_call_line = false;
         for block in self.blocks {
             let (text, is_call_line) = match block {
+                Block::CallCount(count) => {
+                    let noun = if count == 1 { "call" } else { "calls" };
+                    (
+                        format!("- → {} tool {noun}, not shown", thousands(count)),
+                        false,
+                    )
+                }
                 Block::CallLine(text) => (text, true),
                 Block::Paragraph(text) => (text, false),
             };
@@ -437,8 +453,8 @@ impl Document {
     }
 
     /// Where each turn is in `text`, one line per turn. Of a very long
-    /// session only both ends are listed.
-    pub fn index(&self) -> String {
+    /// session only both ends are listed unless all entries were requested.
+    pub fn index(&self, all: bool) -> String {
         let mut index = Vec::with_capacity(self.sections.len());
         let mut line = self.header.matches('\n').count() + 1;
         for section in &self.sections {
@@ -453,7 +469,7 @@ impl Document {
             ));
             line = end;
         }
-        if index.len() > 2 * INDEX_EDGE {
+        if !all && index.len() > 2 * INDEX_EDGE {
             let hidden = index.len() - 2 * INDEX_EDGE;
             let note = format!(
                 "- … {hidden} turns not listed; every turn starts with a `## Turn N` line in the file"

@@ -22,7 +22,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use error::{Error, Exit, Result};
@@ -96,6 +96,9 @@ struct ShowArgs {
     /// Write the transcript to this file and print an index
     #[arg(long)]
     out: Option<String>,
+    /// Print the header and complete turn index without writing a transcript
+    #[arg(long)]
+    index: bool,
     /// Print everything even when it is long
     #[arg(long)]
     stdout: bool,
@@ -113,6 +116,7 @@ impl ShowArgs {
     fn output(&self) -> Output {
         match given(&self.out) {
             Some(out) => Output::File(PathBuf::from(out)),
+            None if self.index => Output::Index,
             None if self.stdout => Output::Print,
             None => Output::Auto {
                 inline_limit: self.inline_limit,
@@ -173,6 +177,18 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
     let text = document.text();
     let length = char_len(&text);
     let destination = match args.output() {
+        Output::Index => {
+            let report = format!(
+                "{}\n\nIndex only ({} chars, {} lines); no transcript was printed or written.\n\
+             Re-run without --index to read it: add --turns A-B / --tail N for a slice, or --out <path> for a file.\n\n\
+             ## Index\n{}\n",
+                document.header(),
+                thousands(length),
+                text.matches('\n').count(),
+                document.index(true),
+            );
+            return Ok((report, Exit::Done));
+        }
         Output::Print => return Ok((text, Exit::Done)),
         Output::Auto { inline_limit } if length <= inline_limit => return Ok((text, Exit::Done)),
         Output::Auto { .. } => Destination::own(&located, args.detail, selection, &text)?,
@@ -188,7 +204,7 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
         thousands(length),
         text.matches('\n').count(),
         destination.path().display(),
-        document.index()
+        document.index(false)
     );
     Ok((report, Exit::Done))
 }
@@ -352,6 +368,14 @@ fn main() -> ExitCode {
         Ok(Err(stop)) if stop.use_stderr() => stop.exit(),
         // --help or --version, in colour on a terminal.
         Ok(Err(stop)) => finish(stop.print(), Exit::Done),
+        Ok(Ok(Cli {
+            command: Command::Show(args),
+        })) if args.index && (args.stdout || given(&args.out).is_some()) => Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--index cannot be combined with --stdout or --out <path>",
+            )
+            .exit(),
         Ok(Ok(cli)) => match run(&cli) {
             Ok((text, exit)) => finish(std::io::stdout().write_all(text.as_bytes()), exit),
             Err(error) => fail(&error),

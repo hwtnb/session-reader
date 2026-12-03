@@ -784,6 +784,85 @@ class CodexTests(StoreFixture):
             os.rename(index + ".away", index)
 
 
+class MessageAndIndexTests(StoreFixture):
+    def test_messages_preserve_dialogue_except_for_call_lines(self):
+        for ref in (CLAUDE_ID, CLAUDE_MIX_ID, CODEX_MIX_ID, AGY_ID, AGY_MIX_ID):
+            with self.subTest(ref=ref):
+                code, dialogue, err = self.run_cli(ref, "--stdout")
+                self.assertEqual((code, err), (0, ""))
+
+                def count_calls(match):
+                    count = len(match.group().splitlines())
+                    return "- → %d tool %s, not shown\n" % (count, "call" if count == 1 else "calls")
+
+                expected = re.sub(r"(?:^- → .*\n)+", count_calls, dialogue, flags=re.MULTILINE)
+                expected = expected.replace(" · detail: dialogue\n", " · detail: messages\n", 1)
+                self.assertEqual(self.run_cli(ref, "--detail", "messages", "--stdout"), (0, expected, ""))
+
+    def test_calls_group_across_hidden_events_but_stop_at_speech_and_notes(self):
+        path = os.path.join(self.root, "calls.jsonl")
+        call = {"type": "tool_use", "name": "Read"}
+        def message(role, content, **extra):
+            return dict(type=role, message={"content": content}, **extra)
+        write_jsonl(path, [
+            message("user", "Earlier conversation", isCompactSummary=True),
+            message("user", "question"),
+            message("assistant", [call] * 1233),
+            message("user", [{"type": "tool_result", "content": "result"}]),
+            message("assistant", [{"type": "thinking", "thinking": "thinking"}, call,
+                                  {"type": "text", "text": "progress"}, call]),
+            message("user", "[Request interrupted by user]"),
+            message("assistant", [call]),
+        ])
+        code, out, err = self.run_cli(path, "--tool", "claude", "--stdout", "--detail", "messages")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("> [note] this transcript starts from a summary", out)
+        self.assertIn("- → 1,234 tool calls, not shown\n\nprogress\n\n- → 1 tool call, not shown\n\n"
+                      "> [note] [Request interrupted by user]\n\n- → 1 tool call, not shown\n", out)
+
+    def test_index_matches_selected_transcript_without_writing_it(self):
+        folder = os.path.join(self.env["TMPDIR"], "session-reader")
+        for selection in (("--tail", "2"), ("--turns", "2-3"), ("--turns", "99")):
+            args = (AGY_ID, "--detail", "messages", *selection)
+            code, document, err = self.run_cli(*args, "--stdout")
+            self.assertEqual((code, err), (0, ""))
+            code, report, err = self.run_cli(*args, "--index", "--inline-limit", "0", "--out", "")
+            self.assertEqual((code, err), (0, ""))
+            header = document.rstrip("\n").split("\n\n## ", 1)[0]
+            preface, index = report.split("## Index\n")
+            self.assertEqual(preface, header + "\n\nIndex only (%s chars, %d lines); no transcript was printed or written.\n"
+                             "Re-run without --index to read it: add --turns A-B / --tail N for a slice, or --out <path> for a file.\n\n"
+                             % (format(len(document), ","), document.count("\n")))
+            lines = document.splitlines()
+            entries = index.strip().splitlines()
+            starts = [i for i, line in enumerate(lines, 1) if line.startswith("## Turn ")]
+            self.assertEqual(len(entries), len(starts))
+            for entry, start, end in zip(entries, starts, [s - 2 for s in starts[1:]] + [len(lines)]):
+                number = lines[start - 1].split()[2]
+                size = len("\n".join(lines[start - 1:end]))
+                self.assertTrue(entry.startswith("- Turn %s · L%d-L%d · %s chars · " %
+                                                 (number, start, end, format(size, ","))), entry)
+        self.assertFalse(os.path.exists(folder))
+
+    def test_only_explicit_index_lists_every_turn(self):
+        path = os.path.join(self.root, "many.jsonl")
+        write_jsonl(path, [dict(type=role, message={"content": text}) for _ in range(83)
+                           for role, text in [("user", "question"), ("assistant", "answer")]])
+        for options, expected in [(("--index",), list(range(1, 84))),
+                                  (("--out", os.path.join(self.root, "many.md")), list(range(1, 41)) + list(range(44, 84)))]:
+            code, out, err = self.run_cli(path, "--tool", "claude", *options)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual([int(n) for n in re.findall(r"^- Turn (\d+) ·", out, re.MULTILINE)], expected)
+
+    def test_index_output_conflicts_are_usage_errors(self):
+        target = os.path.join(self.root, "conflict.md")
+        for extra in (("--stdout",), ("--out", target)):
+            code, out, err = self.run_cli(CLAUDE_ID, "--index", *extra)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("--index", err)
+        self.assertFalse(os.path.exists(target))
+
+
 class AntigravityTests(StoreFixture):
     def test_results_pair_with_calls_in_order(self):
         code, out, _ = self.run_cli(AGY_ID, "--turns", "1")
@@ -2413,7 +2492,7 @@ class ParityTests(StoreFixture):
         if can_zst():
             refs.append("codex://threads/" + CODEX_ID)
         for ref in refs:
-            for detail in ("dialogue", "tools", "full"):
+            for detail in ("messages", "dialogue", "tools", "full"):
                 code, out, _ = self.same(ref, "--detail", detail, "--stdout")
                 self.assertEqual(code, 0, ref)
                 self.assertTrue(out.startswith("# "), ref)
@@ -2428,6 +2507,7 @@ class ParityTests(StoreFixture):
                       ["--tail", "1"], ["--tail", "50"], ["--turns", "x"]):
             for ref in (AGY_ID, CLAUDE_MIX_ID, CODEX_MIX_ID):
                 self.same(ref, "--stdout", *extra)
+                self.same(ref, "--index", "--detail", "messages", *extra)
 
     def test_file_output_and_index(self):
         for ref in (AGY_ID, CLAUDE_MIX_ID):
