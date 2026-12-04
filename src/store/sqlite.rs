@@ -6,38 +6,36 @@ use std::time::Duration;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::error::warn;
 use crate::text::url_quote;
 
 /// Open read-only. Falls back to immutable mode, which a WAL database needs
-/// when its directory is not writable (sandboxes).
-pub fn open(path: &Path, report: bool) -> Option<Connection> {
-    if !path.is_file() {
-        return None;
-    }
-    let mut last = String::new();
-    for mode in ["mode=ro", "immutable=1"] {
+/// when its directory is not writable (sandboxes); the error is that mode's.
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let open = |mode: &str| {
         let uri = format!("file:{}?{mode}", url_quote(&path.to_string_lossy()));
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-        let opened = Connection::open_with_flags(&uri, flags).and_then(|con| {
-            con.busy_timeout(Duration::from_secs(2))?;
-            con.query_row("select count(*) from sqlite_master", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-            Ok(con)
-        });
-        match opened {
-            Ok(con) => return Some(con),
-            Err(error) => last = error.to_string(),
-        }
+        let con = Connection::open_with_flags(&uri, flags)?;
+        con.busy_timeout(Duration::from_secs(2))?;
+        con.query_row("select count(*) from sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        Ok(con)
+    };
+    open("mode=ro").or_else(|_| open("immutable=1"))
+}
+
+/// What SQLite said, without what rusqlite adds: the URI of a database that
+/// cannot be opened, or the statement and offset of a query that failed.
+pub fn reason(error: &rusqlite::Error) -> String {
+    if let rusqlite::Error::SqliteFailure(failure, _) = error
+        && failure.code == rusqlite::ErrorCode::CannotOpen
+    {
+        return rusqlite::ffi::code_to_str(failure.extended_code).to_string();
     }
-    if report {
-        warn(format_args!(
-            "cannot open {} ({last}); falling back to file scan",
-            path.display()
-        ));
+    if let rusqlite::Error::SqlInputError { msg, .. } = error {
+        return msg.clone();
     }
-    None
+    error.to_string()
 }
 
 /// A column that should hold text, whatever it holds.

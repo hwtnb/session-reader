@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Kept, Query, Store, session_from_path, sqlite};
-use crate::error::{Result, warn};
+use super::{Index, IndexFailure, Kept, Listed, Query, Store, session_from_path, sqlite};
+use crate::error::Result;
 use crate::event::{Call, Conversation, Detail, Entry, Event, ToolResult};
 use crate::files::{Blocked, env_or, glob, home, is_file, modified};
 use crate::json::{as_text, is_set, str_field, text_or};
@@ -28,6 +28,9 @@ pub struct Antigravity {
 struct Summaries {
     titles: HashMap<String, String>,
     workspaces: HashMap<String, String>,
+    /// There is no database, or it could not be read to the end.
+    unavailable: bool,
+    failure: Option<IndexFailure>,
 }
 
 /// `title:"..."` from a protobuf text file; non-ASCII bytes are octal-escaped.
@@ -101,9 +104,24 @@ impl Antigravity {
     fn summaries(&self) -> Summaries {
         static URI_RE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r#"file://[^\s",\]]+"#).unwrap());
-        let mut summaries = Summaries::default();
-        let Some(con) = sqlite::open(&self.summaries_file(), true) else {
+        let mut summaries = Summaries {
+            unavailable: true,
+            ..Summaries::default()
+        };
+        let path = self.summaries_file();
+        if !path.is_file() {
             return summaries;
+        }
+        let con = match sqlite::open(&path) {
+            Ok(con) => con,
+            Err(error) => {
+                summaries.failure = Some(IndexFailure::opening(
+                    Index::AntigravitySummaries,
+                    &path,
+                    sqlite::reason(&error),
+                ));
+                return summaries;
+            }
         };
         let mut read = || -> rusqlite::Result<()> {
             let mut statement = con.prepare(
@@ -124,15 +142,21 @@ impl Antigravity {
             }
             Ok(())
         };
-        if let Err(error) = read() {
-            warn(format_args!("Antigravity summaries query failed ({error})"));
+        match read() {
+            Ok(()) => summaries.unavailable = false,
+            Err(error) => {
+                summaries.failure = Some(IndexFailure::query(
+                    Index::AntigravitySummaries,
+                    sqlite::reason(&error),
+                ));
+            }
         }
         summaries
     }
 }
 
 impl Store for Antigravity {
-    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Vec<Session> {
+    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Listed {
         let summaries = self.summaries();
         let named = |id: &str, names: &HashMap<String, String>| {
             names.get(id).filter(|name| !name.is_empty()).cloned()
@@ -158,11 +182,15 @@ impl Store for Antigravity {
             let updated = modified(&log);
             let mut session = Session::new(Origin::Antigravity, id, Some(log));
             session.names = dedupe(title);
+            session.cwds_incomplete = cwd.is_none() && summaries.unavailable;
             session.cwd = cwd;
             session.updated = updated;
             sessions.push(session);
         }
-        sessions
+        Listed {
+            sessions,
+            failure: summaries.failure,
+        }
     }
 
     fn session_at(&self, path: &Path) -> Result<Session> {
@@ -235,11 +263,13 @@ impl Store for Antigravity {
                 }
                 "GENERIC" => {
                     let call = pending.pop_front().unwrap_or_default();
-                    let output = match record.get("error").filter(|error| is_set(Some(error))) {
-                        Some(error) => format!("{content}\n[error] {}", as_text(error)),
-                        None => content.to_string(),
-                    };
-                    push(Event::Result(ToolResult::new(&output, &call, detail)));
+                    push(Event::Result(ToolResult::new(&call, detail, || {
+                        let output = match record.get("error").filter(|error| is_set(Some(error))) {
+                            Some(error) => format!("{content}\n[error] {}", as_text(error)),
+                            None => content.to_string(),
+                        };
+                        (output, None)
+                    })));
                 }
                 _ if !trim(content).is_empty() => {
                     push(Event::note(detail.summarized(content), Detail::Tools));

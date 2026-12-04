@@ -11,12 +11,12 @@ use std::thread;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::{Kept, Query, Store, UUID_RE, session_from_path};
+use super::{Kept, Listed, Older, Query, Store, UUID_RE, Window, session_from_path};
 use crate::error::{Error, Result};
 use crate::event::{
     Call, Conversation, Detail, Elsewhere, Entry, Event, ToolResult, flatten_content,
 };
-use crate::files::{Blocked, env_or, glob, home, is_file, try_modified};
+use crate::files::{Blocked, env_or, glob, home, is_file, too_many_open_files, try_modified};
 use crate::json::{is_set, parse_record, str_field, text_or};
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session};
@@ -139,16 +139,6 @@ impl Meta {
     }
 }
 
-fn too_many_open_files(error: &io::Error) -> bool {
-    match error.raw_os_error() {
-        #[cfg(unix)]
-        Some(libc::EMFILE | libc::ENFILE) => true,
-        #[cfg(windows)]
-        Some(4) => true, // ERROR_TOO_MANY_OPEN_FILES
-        _ => false,
-    }
-}
-
 struct LogMetadata {
     updated: io::Result<Option<time::Time>>,
     fields: io::Result<Option<Meta>>,
@@ -162,11 +152,11 @@ fn needs_retry<T>(result: &io::Result<T>) -> bool {
 impl LogMetadata {
     fn read(
         path: &Path,
-        since: Option<time::Time>,
+        window: Window,
         updated: io::Result<Option<time::Time>>,
         read_title: impl FnOnce(&mut Meta) -> io::Result<()>,
     ) -> Self {
-        let fields = Self::read_fields(path, since, &updated);
+        let fields = Self::read_fields(path, window, &updated);
         let mut log = Self {
             updated,
             fields,
@@ -178,7 +168,7 @@ impl LogMetadata {
 
     fn read_fields(
         path: &Path,
-        since: Option<time::Time>,
+        window: Window,
         updated: &io::Result<Option<time::Time>>,
     ) -> io::Result<Option<Meta>> {
         let date = match updated {
@@ -187,8 +177,10 @@ impl LogMetadata {
         };
         // Keep the fields when the date may still be recovered. The list
         // applies the date filter again with the final modification time.
-        let include = needs_retry(updated) || since.is_none_or(|since| date >= since);
-        // Even an excluded log can have a read error to report.
+        let include = needs_retry(updated) || window.since.is_none_or(|since| date >= since);
+        if !include && window.older == Older::KeepUnread {
+            return Ok(None);
+        }
         read_ends(path).map(|(head, tail)| include.then(|| scan_meta(&head, &tail)))
     }
 
@@ -198,12 +190,12 @@ impl LogMetadata {
         }
     }
 
-    fn retry(&mut self, path: &Path, since: Option<time::Time>) {
+    fn retry(&mut self, path: &Path, window: Window) {
         if needs_retry(&self.updated) {
             self.updated = try_modified(path);
         }
         if needs_retry(&self.fields) {
-            self.fields = Self::read_fields(path, since, &self.updated);
+            self.fields = Self::read_fields(path, window, &self.updated);
         } else if !self.retry_title {
             return;
         }
@@ -212,14 +204,14 @@ impl LogMetadata {
 }
 
 /// Read independent logs concurrently and keep directory order for ties.
-fn read_log_metadata(paths: &[PathBuf], since: Option<time::Time>) -> Vec<LogMetadata> {
+fn read_log_metadata(paths: &[PathBuf], window: Window) -> Vec<LogMetadata> {
     const MAX_READERS: usize = 8;
 
     let read = |paths: &[PathBuf]| {
         paths
             .iter()
             .map(|path| {
-                LogMetadata::read(path, since, try_modified(path), |meta| {
+                LogMetadata::read(path, window, try_modified(path), |meta| {
                     meta.read_title_file(path)
                 })
             })
@@ -228,7 +220,7 @@ fn read_log_metadata(paths: &[PathBuf], since: Option<time::Time>) -> Vec<LogMet
     let readers = thread::available_parallelism().map_or(1, |n| n.get().min(MAX_READERS));
     let mut chunks = paths.chunks(paths.len().div_ceil(readers).max(1));
     let first = chunks.next().unwrap_or_default();
-    let mut metadata = thread::scope(|scope| {
+    let mut logs = thread::scope(|scope| {
         let jobs: Vec<_> = chunks
             .map(|part| {
                 (
@@ -237,16 +229,16 @@ fn read_log_metadata(paths: &[PathBuf], since: Option<time::Time>) -> Vec<LogMet
                 )
             })
             .collect();
-        let mut metadata = read(first);
+        let mut logs = read(first);
         for (part, job) in jobs {
-            metadata.extend(job.map_or_else(|_| read(part), |job| job.join().unwrap()));
+            logs.extend(job.map_or_else(|_| read(part), |job| job.join().unwrap()));
         }
-        metadata
+        logs
     });
-    for (log, path) in metadata.iter_mut().zip(paths) {
-        log.retry(path, since);
+    for (log, path) in logs.iter_mut().zip(paths) {
+        log.retry(path, window);
     }
-    metadata
+    logs
 }
 
 /// The id of the session a transcript holds: the one in its name, as when a
@@ -407,6 +399,12 @@ struct DesktopRecord {
     record: Value,
 }
 
+#[derive(Default)]
+struct DesktopIndex {
+    records: Vec<DesktopRecord>,
+    incomplete: bool,
+}
+
 impl DesktopRecord {
     fn text(&self, key: &str) -> Option<String> {
         self.record
@@ -456,15 +454,18 @@ impl Claude {
         )
     }
 
-    fn desktop_records(files: Vec<PathBuf>) -> Vec<DesktopRecord> {
-        let mut records = Vec::new();
+    fn desktop_records(files: Vec<PathBuf>) -> DesktopIndex {
+        let mut index = DesktopIndex::default();
         for path in files {
             let Ok(text) = fs::read_to_string(&path) else {
+                index.incomplete = true;
                 continue;
             };
             let Ok(record) = serde_json::from_str::<Value>(&text) else {
+                index.incomplete = true;
                 continue;
             };
+            index.incomplete |= !record.is_object();
             let named_after_file = || {
                 path.file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
@@ -475,27 +476,27 @@ impl Claude {
                 .and_then(Value::as_str)
                 .and_then(non_empty)
                 .unwrap_or_else(named_after_file);
-            records.push(DesktopRecord { id, record });
+            index.records.push(DesktopRecord { id, record });
         }
-        records
+        index
     }
 
     fn sessions_with(
         &self,
         paths: Vec<PathBuf>,
-        since: Option<time::Time>,
-        desktop: &[DesktopRecord],
+        window: Window,
+        desktop: &DesktopIndex,
         blocked: &mut Blocked,
     ) -> Vec<Session> {
         let mut by_cli: HashMap<String, &DesktopRecord> = HashMap::new();
-        for record in desktop {
+        for record in &desktop.records {
             if let Some(cli_id) = record.text("cliSessionId") {
                 by_cli.insert(cli_id, record);
             }
         }
         let mut sessions = Vec::new();
-        let metadata = read_log_metadata(&paths, since);
-        for (path, log) in paths.into_iter().zip(metadata) {
+        let logs = read_log_metadata(&paths, window);
+        for (path, log) in paths.into_iter().zip(logs) {
             let Some(id) = path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -505,9 +506,14 @@ impl Claude {
             // An unreadable file is still a session: reporting it lets the
             // read fail with the real reason. Its names are not known, though,
             // so a search by name has not seen all there is.
+            let cwds_incomplete = desktop.incomplete || log.fields.is_err();
             let meta = match log.fields {
                 Ok(Some(meta)) => meta,
-                Ok(None) => continue,
+                // Older than the window.
+                Ok(None) => match window.older {
+                    Older::KeepUnread => Meta::default(),
+                    Older::Check => continue,
+                },
                 Err(error) => {
                     if error.kind() == ErrorKind::PermissionDenied && is_file(&path, blocked) {
                         blocked.note(&path);
@@ -539,6 +545,7 @@ impl Claude {
                     .flatten(),
             )
             .into_iter();
+            session.cwds_incomplete = cwds_incomplete;
             session.cwd = cwds.next();
             session.other_cwds = cwds.collect();
             session.updated = log.updated.ok().flatten();
@@ -552,12 +559,17 @@ impl Claude {
     /// has no such record.
     pub fn by_desktop_id(&self, local_id: &str, blocked: &mut Blocked) -> Result<Vec<Session>> {
         let desktop = Self::desktop_records(self.desktop_files(blocked));
-        let Some(record) = desktop.iter().rev().find(|record| record.id == local_id) else {
+        let Some(record) = desktop
+            .records
+            .iter()
+            .rev()
+            .find(|record| record.id == local_id)
+        else {
             return Ok(Vec::new());
         };
         let found = match record.text("cliSessionId") {
             Some(cli_id) => {
-                self.sessions_with(self.logs(&cli_id, blocked), None, &desktop, blocked)
+                self.sessions_with(self.logs(&cli_id, blocked), Window::ALL, &desktop, blocked)
             }
             None => Vec::new(),
         };
@@ -575,15 +587,16 @@ impl Claude {
 }
 
 impl Store for Claude {
-    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Vec<Session> {
+    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Listed {
         let paths = self.logs(query.id_prefix, blocked);
         // Listing the folders still reports an inaccessible desktop store on a miss.
         let files = self.desktop_files(blocked);
         if paths.is_empty() {
-            return Vec::new();
+            return Vec::new().into();
         }
         let desktop = Self::desktop_records(files);
-        self.sessions_with(paths, query.since, &desktop, blocked)
+        self.sessions_with(paths, query.window, &desktop, blocked)
+            .into()
     }
 
     fn session_at(&self, path: &Path) -> Result<Session> {
@@ -664,16 +677,11 @@ impl Store for Claude {
                 .elsewhere
                 .extend(follows.map(Elsewhere::Follows));
         }
-        // Their transcripts were read too, so `--out` must not replace them.
-        // Two files can hold one session, as when one is a copy.
-        for (id, other) in followers(log, &own_id) {
-            let named = Elsewhere::FollowedBy(id);
-            if !conversation.elsewhere.contains(&named) {
-                conversation.elsewhere.push(named);
-            }
-            conversation.sources.push(other);
-        }
         Ok(conversation)
+    }
+
+    fn followers(&self, log: &Path) -> Vec<(String, PathBuf)> {
+        followers(log, &session_id(log))
     }
 
     fn keep(&self, kept: &mut Kept) {
@@ -717,9 +725,9 @@ fn received(block: &Map<String, Value>, is_meta: bool, detail: Detail) -> Option
     match str_field(block, "type") {
         "text" => typed(str_field(block, "text"), is_meta, detail),
         "tool_result" => Some(Event::Result(ToolResult::new(
-            &flatten_content(block.get("content")),
             str_field(block, "tool_use_id"),
             detail,
+            || (flatten_content(block.get("content")), None),
         ))),
         "image" => Some(Event::User("[image]".to_string())),
         _ => None,
@@ -801,18 +809,15 @@ mod tests {
     fn retrying_the_title_file_keeps_the_log_fields() {
         let path = write_log("retry-title");
         let read = || {
-            LogMetadata::read(
-                &path,
-                None,
-                try_modified(&path),
-                |_| Err(descriptor_error()),
-            )
+            LogMetadata::read(&path, Window::ALL, try_modified(&path), |_| {
+                Err(descriptor_error())
+            })
         };
         let mut log = read();
         let mut with_title = read();
         fs::remove_file(&path).unwrap();
 
-        log.retry(&path, None);
+        log.retry(&path, Window::ALL);
         let meta = log.fields.unwrap().unwrap();
         assert_eq!(meta.custom_title.as_deref(), Some("in the log"));
         assert_eq!(meta.cwd.as_deref(), Some("/work"));
@@ -820,7 +825,7 @@ mod tests {
         let title = title_file(&path);
         fs::create_dir_all(title.parent().unwrap()).unwrap();
         fs::write(&title, r#"{"customTitle":"beside the log"}"#).unwrap();
-        with_title.retry(&path, None);
+        with_title.retry(&path, Window::ALL);
         fs::remove_file(&title).unwrap();
         fs::remove_dir(title.parent().unwrap()).unwrap();
         let meta = with_title.fields.unwrap().unwrap();
@@ -831,13 +836,16 @@ mod tests {
     #[test]
     fn retrying_the_date_keeps_a_log_that_matches_since() {
         let path = write_log("retry-date");
-        let since = time::from_nanos(1);
-        let mut log = LogMetadata::read(&path, since, Err(descriptor_error()), |meta| {
+        let window = Window {
+            since: time::from_nanos(1),
+            older: Older::Check,
+        };
+        let mut log = LogMetadata::read(&path, window, Err(descriptor_error()), |meta| {
             meta.read_title_file(&path)
         });
         fs::write(&path, b"").unwrap();
         let updated = try_modified(&path).unwrap().unwrap();
-        log.retry(&path, since);
+        log.retry(&path, window);
         fs::remove_file(&path).unwrap();
         assert_eq!(log.updated.unwrap(), Some(updated));
         assert_eq!(

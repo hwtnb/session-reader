@@ -111,8 +111,9 @@ pub struct Call {
     pub name: String,
     /// What its result refers to it by.
     pub id: Option<String>,
-    /// One line that identifies it: its most telling argument.
-    pub summary: String,
+    /// One line that identifies it: its most telling argument. Messages,
+    /// which only count calls, have none.
+    pub summary: Option<String>,
     /// The complete input, kept at full detail only.
     pub input: Option<String>,
 }
@@ -131,7 +132,7 @@ impl Call {
         Self {
             name,
             id: some_id(id),
-            summary: summarize_input(input),
+            summary: (detail != Detail::Messages).then(|| summarize_input(input)),
             input: (detail == Detail::Full)
                 .then(complete)
                 .filter(|complete| !complete.is_empty()),
@@ -143,25 +144,44 @@ impl Call {
 pub struct ToolResult {
     /// The call it answers.
     pub call: Option<String>,
-    /// Length of the whole output, known even when its text is not kept.
+    /// What the tool gave back. Messages have none: there, results only
+    /// mark where turns end, so the output is not even decoded.
+    pub output: Option<Output>,
+}
+
+impl ToolResult {
+    /// `decode` gives the output text and exit status.
+    pub fn new(call: &str, detail: Detail, decode: impl FnOnce() -> (String, Option<i64>)) -> Self {
+        Self {
+            call: some_id(call),
+            output: (detail != Detail::Messages).then(|| {
+                let (text, exit_code) = decode();
+                Output::new(&text, exit_code, detail)
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Output {
+    /// Length of the whole text, known even when the text is not kept.
     pub chars: usize,
-    /// As much of the output as the detail level shows.
+    /// As much of the text as the detail level shows.
     pub text: Option<String>,
     /// When the transcript records one.
     pub exit_code: Option<i64>,
 }
 
-impl ToolResult {
-    pub fn new(text: &str, call: &str, detail: Detail) -> Self {
+impl Output {
+    fn new(text: &str, exit_code: Option<i64>, detail: Detail) -> Self {
         Self {
-            call: some_id(call),
             chars: char_len(text),
             text: match detail {
                 Detail::Messages | Detail::Dialogue => None,
                 Detail::Tools => Some(take_chars(text, RESULT_EXCERPT).to_string()),
                 Detail::Full => Some(text.to_string()),
             },
-            exit_code: None,
+            exit_code,
         }
     }
 }
@@ -346,7 +366,7 @@ mod tests {
             ),
             (note(Detail::Dialogue), Detail::Dialogue),
             (
-                Event::Result(ToolResult::new("", "", Detail::Full)),
+                Event::Result(ToolResult::new("", Detail::Full, || (String::new(), None))),
                 Detail::Tools,
             ),
             (note(Detail::Tools), Detail::Tools),
@@ -367,17 +387,15 @@ mod tests {
     #[test]
     fn text_is_kept_only_where_it_is_shown() {
         let long = "x".repeat(RESULT_EXCERPT + 50);
-        let kept = |detail| {
-            ToolResult::new(&long, "id", detail)
-                .text
-                .map(|text| text.len())
-        };
+        let output = |detail| ToolResult::new("id", detail, || (long.clone(), None)).output;
+        let kept = |detail| output(detail).and_then(|output| output.text.map(|text| text.len()));
+        assert!(output(Detail::Messages).is_none());
         assert_eq!(kept(Detail::Dialogue), None);
         assert_eq!(kept(Detail::Tools), Some(RESULT_EXCERPT));
         assert_eq!(kept(Detail::Full), Some(long.len()));
         assert_eq!(
-            ToolResult::new(&long, "", Detail::Dialogue).chars,
-            long.len()
+            output(Detail::Dialogue).map(|output| output.chars),
+            Some(long.len())
         );
         assert!(matches!(
             Event::thinking("t", Detail::Tools),
@@ -397,7 +415,11 @@ mod tests {
 
     #[test]
     fn a_call_is_summarized_by_its_most_telling_argument() {
-        let summary = |input| Call::new(Some(&input), String::new(), "", Detail::Dialogue).summary;
+        let summary = |input| {
+            Call::new(Some(&input), String::new(), "", Detail::Dialogue)
+                .summary
+                .unwrap()
+        };
         assert_eq!(
             summary(json!({"description": "d", "command": "ls -l"})),
             "ls -l"

@@ -239,11 +239,9 @@ def open_text(path):
     return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
 
 
-def open_db(path, quiet=False):
+def open_db(path, report=warn):
     """Open SQLite read-only. Falls back to immutable mode, which a WAL database
     needs when its directory is not writable (sandboxes)."""
-    if not os.path.isfile(path):
-        return None
     last = None
     for mode in ("mode=ro", "immutable=1"):
         con = None
@@ -255,8 +253,8 @@ def open_db(path, quiet=False):
             last = exc
             if con is not None:
                 con.close()
-    if not quiet:
-        warn("cannot open %s (%s); falling back to file scan" % (path, last))
+    if report is not None:
+        report("cannot open %s (%s); falling back to file scan" % (path, last))
     return None
 
 
@@ -414,6 +412,7 @@ class Session:
     note: str = ""
     preview: str = ""  # start of the first user message; matched like a name, shown only as a fallback title
     other_cwds: list = field(default_factory=list)  # earlier working directories, matched by --cwd
+    cwd_unavailable: bool = False  # its metadata source could not supply a cwd
 
     def in_cwd(self, wanted):
         return any(wanted in cwd.lower() for cwd in [self.cwd] + self.other_cwds)
@@ -457,17 +456,26 @@ def claude_desktop_records():
     return glob_paths(os.path.join(claude_desktop_root(), "claude-code-sessions"), ["*", "*", "local_*.json"])
 
 
-def claude_desktop_index():
-    """Desktop app sessions: local_<uuid> -> record with cliSessionId and title."""
-    index = {}
+def claude_desktop_index(lookup_id=None):
+    """Object records for CLI metadata, and the last record for an explicit desktop ID."""
+    index, incomplete, found = {}, False, None
     for path in claude_desktop_records():
         try:
             with open(path, encoding="utf-8") as handle:
                 record = json.load(handle)
         except (OSError, ValueError):
+            incomplete = True
             continue
-        index[record.get("sessionId") or os.path.basename(path)[:-5]] = record
-    return index
+        local_id = os.path.basename(path)[:-5]
+        if isinstance(record, dict):
+            local_id = record.get("sessionId") or local_id
+            index[local_id] = record
+        else:
+            incomplete = True
+            record = {}
+        if local_id == lookup_id:
+            found = record
+    return index, incomplete, found
 
 
 def _claude_meta(path):
@@ -518,17 +526,19 @@ def _claude_meta(path):
 
 
 def claude_sessions(id_prefix="", desktop=None):
-    desktop = claude_desktop_index() if desktop is None else desktop
+    records, incomplete, _ = claude_desktop_index() if desktop is None else desktop
     by_cli = {}
-    for local_id, record in desktop.items():
+    for local_id, record in records.items():
         if record.get("cliSessionId"):
             by_cli[record["cliSessionId"]] = (local_id, record)
     sessions = []
     for path in claude_logs(id_prefix):
         sid = os.path.basename(path)[:-6]
+        cwd_unavailable = incomplete
         try:
             titles, cwd, preview = _claude_meta(path)
         except OSError as exc:
+            cwd_unavailable = True
             # Still a session: reporting it lets the read fail with the real reason.
             # Its names are not known, though, so a search by name has not seen all there is.
             if isinstance(exc, PermissionError) and is_file(path):
@@ -540,15 +550,15 @@ def claude_sessions(id_prefix="", desktop=None):
         # The transcript starts in the folder the session began in; the app records where it is now.
         cwds = dedupe([record.get("cwd"), cwd, record.get("originCwd")])
         sessions.append(
-            Session("claude", sid, path, names, cwds[0] if cwds else "", updated, local_id, preview, cwds[1:])
+            Session("claude", sid, path, names, cwds[0] if cwds else "", updated, local_id, preview, cwds[1:], cwd_unavailable)
         )
     return sessions
 
 
 def claude_by_desktop_id(local_id):
-    desktop = claude_desktop_index()
-    record = desktop.get(local_id)
-    if not record:
+    desktop = claude_desktop_index(local_id)
+    _, _, record = desktop
+    if record is None:
         return []
     cli_id = record.get("cliSessionId")
     found = claude_sessions(cli_id, desktop) if cli_id else []
@@ -572,13 +582,22 @@ def codex_names_file():
     return os.path.join(codex_root(), "session_index.jsonl")
 
 
-def _codex_db(quiet=False):
+def _codex_db(report=warn):
     best, best_version = None, -1
     for path in codex_indexes():
         match = re.search(r"state_([0-9]+)\.sqlite$", path)
         if match and int(match.group(1)) > best_version:
             best, best_version = path, int(match.group(1))
-    return open_db(best, quiet) if best else None
+    if best is None:
+        return None
+    try:
+        if not stat.S_ISREG(os.stat(best).st_mode):
+            return None
+    except PermissionError:
+        pass  # Let SQLite report the inaccessible target through the usual fallback.
+    except (OSError, ValueError):
+        return None
+    return open_db(best, report)
 
 
 def codex_rollout_folders(name):
@@ -671,13 +690,13 @@ def _codex_from_files(id_prefix):
         if sid.startswith((id_prefix or "").lower()):
             newest[sid] = path
     return [
-        Session("codex", sid, path, dedupe([names.get(sid)]), "", modified(path))
+        Session("codex", sid, path, dedupe([names.get(sid)]), "", modified(path), cwd_unavailable=True)
         for sid, path in newest.items()
     ]
 
 
-def codex_sessions(id_prefix="", include_subagents=False):
-    con = _codex_db()
+def codex_sessions(id_prefix="", include_subagents=False, report=warn):
+    con = _codex_db(report)
     if con is None:
         return _codex_from_files(id_prefix)
     try:
@@ -704,7 +723,7 @@ def codex_sessions(id_prefix="", include_subagents=False):
             args = (id_prefix.lower() + "%",)
         rows = con.execute(sql, args).fetchall()
     except sqlite3.Error as exc:
-        warn("Codex index query failed (%s); falling back to file scan" % exc)
+        report("Codex index query failed (%s); falling back to file scan" % exc)
         return _codex_from_files(id_prefix)
     finally:
         con.close()
@@ -723,7 +742,8 @@ def codex_sessions(id_prefix="", include_subagents=False):
             updated = max(-limit, min(limit - 1, updated_ms * (SECOND // 1000)))
         else:
             updated = as_time(updated)
-        sessions.append(Session("codex", sid, rollout or "", names, cwd or "", updated, ", ".join(notes), preview))
+        sessions.append(Session("codex", sid, rollout or "", names, cwd or "", updated, ", ".join(notes), preview,
+                                cwd_unavailable=not cwd))
     if id_prefix:
         # Threads the index has not caught up with still count, or a prefix
         # could look unique when it is not.
@@ -768,10 +788,12 @@ def antigravity_logs(folder):
     return [os.path.join(logs, name) for name in ("transcript_full.jsonl", "transcript.jsonl")]
 
 
-def antigravity_sessions(id_prefix=""):
+def antigravity_sessions(id_prefix="", report=warn):
     root = antigravity_root()
     titles, workspaces = {}, {}
-    con = open_db(antigravity_summaries_file())
+    path = antigravity_summaries_file()
+    con = open_db(path, report) if os.path.isfile(path) else None
+    unavailable = con is None
     if con is not None:
         try:
             for cid, title, uris in con.execute(
@@ -781,7 +803,8 @@ def antigravity_sessions(id_prefix=""):
                 found = re.search(r"file://[^\s\",\]]+", uris or "")
                 workspaces[cid] = urllib.parse.unquote(found.group(0)[7:]) if found else ""
         except sqlite3.Error as exc:
-            warn("Antigravity summaries query failed (%s)" % exc)
+            unavailable = True
+            report("Antigravity summaries query failed (%s)" % exc)
         finally:
             con.close()
     sessions = []
@@ -792,7 +815,8 @@ def antigravity_sessions(id_prefix=""):
             continue
         title = titles.get(cid) or _pbtxt_title(os.path.join(root, "annotations", cid + ".pbtxt"))
         sessions.append(
-            Session("antigravity", cid, path, dedupe([title]), workspaces.get(cid, ""), modified(path))
+            Session("antigravity", cid, path, dedupe([title]), workspaces.get(cid, ""), modified(path),
+                    cwd_unavailable=unavailable and not workspaces.get(cid))
         )
     return sessions
 
@@ -827,7 +851,7 @@ def store_files():
 
 def codex_recorded():
     """Every rollout path in the index, which can be outside Codex's folder."""
-    con = _codex_db(quiet=True)
+    con = _codex_db(report=None)
     if con is None:
         return []
     try:
@@ -868,14 +892,20 @@ def store_places():
 # ---- Resolution
 
 
-def all_sessions(tools, id_prefix="", include_subagents=False):
+def all_sessions(tools, id_prefix="", include_subagents=False, index_warnings=None):
+    def report(tool, message):
+        if index_warnings is None:
+            warn(message)
+        else:
+            index_warnings[tool] = message
+
     sessions = []
     if "claude" in tools:
         sessions += claude_sessions(id_prefix)
     if "codex" in tools:
-        sessions += codex_sessions(id_prefix, include_subagents)
+        sessions += codex_sessions(id_prefix, include_subagents, lambda message: report("codex", message))
     if "antigravity" in tools:
-        sessions += antigravity_sessions(id_prefix)
+        sessions += antigravity_sessions(id_prefix, lambda message: report("antigravity", message))
     return sessions
 
 
@@ -967,6 +997,11 @@ def resolve_one(ref, tool="", include_subagents=False):
             EXIT_AMBIGUOUS,
         )
     session = sessions[0]
+    session.path = located_path(session)
+    return session
+
+
+def located_path(session):
     mark = len(UNREADABLE)
     located = locate(session)
     if not located:
@@ -975,8 +1010,7 @@ def resolve_one(ref, tool="", include_subagents=False):
             "%s session %s is listed but its transcript file is missing" % (TOOL_LABEL[session.tool], session.id),
             EXIT_NOT_FOUND,
         )
-    session.path = located
-    return session
+    return located
 
 
 def newest_first(session):
@@ -1935,15 +1969,15 @@ def cmd_list(args):
     sessions = all_sessions((args.tool,) if args.tool else TOOLS, "", args.all)
     for folder in sorted(set(UNREADABLE[mark:])):
         warn("cannot read %s; the list may be incomplete" % folder)
+    if args.since:
+        since = local_midnight(args.since)
+        sessions = [s for s in sessions if s.updated >= since]
     if args.query:
         wanted = norm(args.query)
         sessions = [s for s in sessions if s.matches(wanted, False)]
     if args.cwd:
-        wanted = args.cwd.lower()
-        sessions = [s for s in sessions if s.in_cwd(wanted)]
-    if args.since:
-        since = local_midnight(args.since)
-        sessions = [s for s in sessions if s.updated >= since]
+        cwd = args.cwd.lower()
+        sessions = [s for s in sessions if s.in_cwd(cwd)]
     sessions.sort(key=newest_first)
     total = len(sessions)
     sessions = sessions[: args.limit] if args.limit else sessions
@@ -1954,6 +1988,166 @@ def cmd_list(args):
         if total > len(sessions):
             print("… %d more (raise --limit, or narrow with --query/--cwd/--since/--tool)" % (total - len(sessions)))
     return 0
+
+
+def original_start(original, folded, at):
+    """Map an offset back to the original, unless characters composed together."""
+    if original.isascii():
+        return at
+    pos, source = 0, None
+    for i, char in enumerate(original):
+        piece = char.lower() if char.isascii() else norm(char)
+        if not folded.startswith(piece, pos):
+            return None
+        if pos <= at < pos + len(piece):
+            source = i
+        pos += len(piece)
+    return source if pos == len(folded) else None
+
+
+def search_excerpt(text, folded, at):
+    display = one_line(text, 0)
+    source = original_start(display, folded, at)
+    if source is None:
+        display = folded
+    else:
+        at = source
+    start = max(0, at - 24)
+    end = start + 96
+    return ("…" if start else "") + display[start:end] + ("…" if end < len(display) else "")
+
+
+def matching_turns(events, wanted):
+    lines, more, count = [], [], 0
+    for number, turn in enumerate(split_turns(events)):
+        if not number:
+            continue
+        for event in turn:
+            if event.kind not in ("user", "assistant"):
+                continue
+            folded = norm(event.text)
+            at = folded.find(wanted)
+            if at < 0:
+                continue
+            count += 1
+            if count <= 3:
+                lines.append("- Turn %d, %s: %s" % (number, event.kind, search_excerpt(event.text, folded, at)))
+            else:
+                if len(more) == 10:
+                    del more[5]
+                more.append(str(number))
+            break
+    if more:
+        if count - 3 > len(more):
+            more.insert(5, "…")
+        lines.append("- {:,} more {}: {}".format(count - 3, "turn" if count == 4 else "turns", ", ".join(more)))
+    return lines
+
+
+def search_section(session, lines, source):
+    header = ["## " + session.title, "- tool: " + TOOL_LABEL[session.tool], "- id: " + session.id]
+    if session.cwd:
+        header.append("- cwd: " + session.cwd)
+    if session.updated:
+        header.append("- updated: " + epoch_time(session.updated))
+    if source:
+        header.append("- source: " + session.path)
+    return "\n".join(header + lines)
+
+
+def counted(n, noun):
+    return "{:,} {}{}".format(n, noun, "" if n == 1 else "s")
+
+
+def cmd_search(args):
+    wanted = norm(args.query)
+    if not wanted:
+        raise ReaderError("search query is empty", 2)
+    mark = len(UNREADABLE)
+    index_warnings = {}
+    sessions = all_sessions((args.tool,) if args.tool else TOOLS, "", args.all, index_warnings)
+    if "codex" in index_warnings:
+        warn(index_warnings["codex"])
+    copies = {}
+    for session in sessions:
+        if session.tool == "claude":
+            copies[session.id] = copies.get(session.id, 0) + 1
+    since = local_midnight(args.since) if args.since else None
+    ranks = dict.fromkeys(UNREADABLE[mark:], 0)
+    unknown_cwd = first_antigravity = None
+    candidates = []
+    cwd = args.cwd.lower()
+    for session in sorted(sessions, key=newest_first):
+        if since is not None and session.updated < since:
+            ranks.pop(session.path, None)
+            continue
+        keep = not cwd or session.in_cwd(cwd)
+        rank = len(candidates) if session.tool == "antigravity" or session.updated else 0
+        if first_antigravity is None and session.tool == "antigravity" and (keep or session.cwd_unavailable):
+            first_antigravity = rank
+        if not keep:
+            if session.path in ranks:
+                ranks[session.path] = rank
+            if session.cwd_unavailable:
+                unknown_cwd = rank if unknown_cwd is None else min(unknown_cwd, rank)
+        else:
+            candidates.append(session)
+            ranks.pop(session.path, None)
+    sections, examined, unreadable = [], 0, 0
+    for session in candidates:
+        examined += 1
+        try:
+            session.path = located_path(session)
+            conversation = parse(session, "messages")
+        except ReaderError as exc:
+            warn(str(exc))
+            unreadable += 1
+            continue
+        except OSError as exc:
+            warn("cannot read %s; check that this process may read it" % (exc.filename or session.path))
+            unreadable += 1
+            continue
+        if not conversation.complete:
+            unreadable += 1
+            for line in conversation.history:
+                if line.startswith("- warning: "):
+                    warn(line[len("- warning: "):])
+        lines = matching_turns(conversation.events, wanted)
+        del conversation
+        if lines:
+            source = session.tool == "claude" and copies.get(session.id, 0) > 1
+            sections.append(search_section(session, lines, source))
+            if len(sections) == args.limit:
+                break
+    limited = args.limit != 0 and len(sections) == args.limit
+
+    def relevant(rank):
+        return rank is not None and (not limited or rank < examined)
+
+    places = sorted(path for path, rank in ranks.items() if relevant(rank))
+    incomplete = "codex" in index_warnings or bool(places) or relevant(unknown_cwd)
+    if "antigravity" in index_warnings and relevant(first_antigravity):
+        warn(index_warnings["antigravity"])
+    for place in places:
+        warn("cannot read %s; the search may be incomplete" % place)
+    hits = counted(len(sections), "session") if sections else "No session"
+    if examined < len(candidates):
+        detail = "{:,} of {} examined; stopped at --limit {}".format(examined, counted(len(candidates), "session"), args.limit)
+    else:
+        detail = counted(examined, "session") + " examined"
+    if unreadable:
+        detail += "; {:,} could not be read".format(unreadable)
+    if incomplete:
+        detail += "; some locations could not be searched"
+    print("# Search: " + one_line(args.query, 0))
+    print()
+    print("%s matched (%s)." % (hits, detail))
+    for section in sections:
+        print()
+        print(section)
+    if sections:
+        return 0
+    return EXIT_ERROR if unreadable or incomplete else EXIT_NOT_FOUND
 
 
 class Once(argparse.Action):
@@ -1989,7 +2183,7 @@ def build_parser():
 
     def common(p):
         p.add_argument("--tool", action=Once, choices=TOOLS, default="", help="limit the search to one tool")
-        p.add_argument("--all", action=Once, nargs=0, default=False, help="include Codex subagent threads in name searches and lists")
+        p.add_argument("--all", action=Once, nargs=0, default=False, help="include Codex subagent threads in searches and lists")
 
     show = sub.add_parser("show", allow_abbrev=False, help="print a session transcript")
     show.add_argument("ref", help="session id, local_<id>, deep link, transcript path, or session name")
@@ -2013,14 +2207,23 @@ def build_parser():
     res.add_argument("--json", action=Once, nargs=0, default=False)
     res.set_defaults(func=cmd_resolve)
 
+    def listing(p):
+        p.add_argument("--cwd", action=Once, default="", help="substring of the working directory")
+        p.add_argument("--since", action=Once, default="", help="updated on or after YYYY-MM-DD")
+        p.add_argument("--limit", action=Once, type=unsigned_size, default=20)
+
     lst = sub.add_parser("list", allow_abbrev=False, help="list recent sessions")
     common(lst)
     lst.add_argument("--query", action=Once, default="", help="substring of the session name")
-    lst.add_argument("--cwd", action=Once, default="", help="substring of the working directory")
-    lst.add_argument("--since", action=Once, default="", help="updated on or after YYYY-MM-DD")
-    lst.add_argument("--limit", action=Once, type=unsigned_size, default=20)
+    listing(lst)
     lst.add_argument("--json", action=Once, nargs=0, default=False)
     lst.set_defaults(func=cmd_list)
+
+    search = sub.add_parser("search", allow_abbrev=False, help="find a phrase in user and assistant messages across sessions")
+    common(search)
+    listing(search)
+    search.add_argument("query", metavar="QUERY", help="phrase to find in a single message")
+    search.set_defaults(func=cmd_search)
     return parser
 
 
@@ -2050,11 +2253,15 @@ def main(argv=None):
     if not all(map(is_utf8, argv)):
         complain("arguments must be valid UTF-8")
         return EXIT_ERROR
-    if argv and argv[0] not in ("show", "resolve", "list", "-h", "--help", "-V", "--version"):
+    if argv and argv[0] not in ("show", "resolve", "list", "search", "-h", "--help", "-V", "--version"):
         argv.insert(0, "show")
     try:
         parser = build_parser()
         args = parser.parse_args(argv)
+        # argparse accepts some leading-dash phrases (such as -1) as
+        # positionals. As with clap, use the option terminator for those.
+        if args.func == cmd_search and args.query.startswith("-") and args.query != "-" and argv[-2:] != ["--", args.query]:
+            parser.error("use -- before a search query beginning with '-'")
         if args.func == cmd_show and args.index and (args.stdout or args.out):
             parser.error("--index cannot be combined with --stdout or --out <path>")
     except SystemExit as stop:  # --help, --version, or a usage error

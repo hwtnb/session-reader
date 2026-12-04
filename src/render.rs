@@ -112,7 +112,7 @@ impl Selection {
 
 /// Turn 0 holds anything before the first user message; a new turn starts at
 /// each user message that follows assistant activity.
-fn split_turns(entries: &[Entry]) -> Vec<&[Entry]> {
+pub fn split_turns(entries: &[Entry]) -> Vec<&[Entry]> {
     let mut turns = Vec::new();
     let mut start = 0;
     let mut answered = false;
@@ -246,15 +246,17 @@ impl Turn<'_> {
         }
         match event {
             Event::Result(result) => {
-                if !self.results.shown_with_call(result) {
-                    let status = result
+                if let Some(output) = &result.output
+                    && !self.results.shown_with_call(result)
+                {
+                    let status = output
                         .exit_code
                         .map(|code| format!(", exit code {code}"))
                         .unwrap_or_default();
                     self.paragraph(format!(
                         "← tool result ({} chars{status})\n\n{}",
-                        thousands(result.chars),
-                        fence(result.text.as_deref().unwrap_or(""), "")
+                        thousands(output.chars),
+                        fence(output.text.as_deref().unwrap_or(""), "")
                     ));
                 }
             }
@@ -291,41 +293,45 @@ impl Turn<'_> {
     }
 
     fn call(&self, call: &Call) -> Block {
-        let mut line = format!("- → {}: {}", call.name, call.summary);
-        let result = self.results.answering(call);
+        let summary = call.summary.as_deref().unwrap_or_default();
+        let mut line = format!("- → {}: {summary}", call.name);
+        let output = self
+            .results
+            .answering(call)
+            .and_then(|result| result.output.as_ref());
         if self.detail == Detail::Dialogue {
-            if let Some(result) = result {
-                let failed = match result.exit_code {
+            if let Some(output) = output {
+                let failed = match output.exit_code {
                     Some(code) if code != 0 => format!("exit {code}, "),
                     _ => String::new(),
                 };
                 line.push_str(&format!(
                     "  ({failed}output {} chars, not shown)",
-                    thousands(result.chars)
+                    thousands(output.chars)
                 ));
             }
             return Block::CallLine(line);
         }
         if let Some(input) = &call.input
-            && one_line(input, 0) != call.summary
+            && one_line(input, 0) != summary
         {
             line.push('\n');
             line.push_str(&fence(input, "  "));
         }
-        if let Some(result) = result.filter(|result| result.chars > 0) {
-            let shown = result.text.as_deref().unwrap_or("");
+        if let Some(output) = output.filter(|output| output.chars > 0) {
+            let shown = output.text.as_deref().unwrap_or("");
             line.push('\n');
             line.push_str(&fence(shown, "  "));
             let shown_chars = char_len(shown);
-            if shown_chars < result.chars {
+            if shown_chars < output.chars {
                 line.push_str(&format!(
                     "\n  … ({} of {} chars shown)",
                     thousands(shown_chars),
-                    thousands(result.chars)
+                    thousands(output.chars)
                 ));
             }
         }
-        if let Some(code) = result.and_then(|result| result.exit_code) {
+        if let Some(code) = output.and_then(|output| output.exit_code) {
             line.push_str(&format!("\n  [exit code {code}]"));
         }
         Block::Paragraph(line)

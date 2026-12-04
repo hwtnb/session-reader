@@ -19,8 +19,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::error::{Error, Result};
-use crate::event::{Conversation, Detail};
+use crate::error::{Error, Result, warn};
+use crate::event::{Conversation, Detail, Elsewhere};
 use crate::files::{Blocked, expand_user, is_file, modified};
 use crate::json::str_field;
 use crate::lines::JsonLines;
@@ -47,10 +47,14 @@ pub enum Lookup<T> {
     Missing,
     /// A folder on the way could not be entered.
     Blocked(PathBuf),
+    OpenFileLimit(PathBuf),
 }
 
 impl<T> Lookup<T> {
     fn of(found: Option<T>, blocked: &Blocked) -> Self {
+        if let Some(path) = blocked.open_file_limit() {
+            return Lookup::OpenFileLimit(path.to_path_buf());
+        }
         match (found, blocked.first()) {
             (Some(found), _) => Lookup::Found(found),
             (None, Some(folder)) => Lookup::Blocked(folder.to_path_buf()),
@@ -95,6 +99,33 @@ pub struct Located {
     pub log: PathBuf,
 }
 
+/// What becomes of a transcript last updated before the date a listing
+/// wants. Its date is known without opening it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Older {
+    /// Open it all the same, so that one that cannot be read is reported,
+    /// and leave it out.
+    Check,
+    /// Keep it, unopened, as a session known by its file: its id still counts.
+    KeepUnread,
+}
+
+/// Which transcripts a listing wants read.
+#[derive(Clone, Copy)]
+pub struct Window {
+    /// Earliest update wanted; the caller applies it to the result.
+    pub since: Option<Time>,
+    pub older: Older,
+}
+
+impl Window {
+    /// Every transcript, so none is older.
+    pub const ALL: Self = Self {
+        since: None,
+        older: Older::Check,
+    };
+}
+
 /// Which sessions to list.
 #[derive(Clone, Copy)]
 struct Query<'a> {
@@ -102,16 +133,97 @@ struct Query<'a> {
     id_prefix: &'a str,
     /// Whether Codex subagent threads are wanted when no id is given.
     subagents: bool,
-    /// Earliest update wanted by list. Older logs need no names.
-    since: Option<Time>,
+    window: Window,
+}
+
+/// A database that names sessions or tells where they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Index {
+    Codex,
+    AntigravitySummaries,
+}
+
+/// A database that could not be used. Without it, the store scans files,
+/// which tell less: sessions can lack names and folders, and Codex logs
+/// outside the store are not found.
+#[derive(Debug)]
+pub struct IndexFailure {
+    pub index: Index,
+    /// The database, when it could not be opened; otherwise its query failed.
+    opening: Option<PathBuf>,
+    /// What went wrong, as SQLite or the store puts it.
+    reason: String,
+}
+
+impl IndexFailure {
+    fn opening(index: Index, path: &Path, reason: String) -> Self {
+        Self {
+            index,
+            opening: Some(path.to_path_buf()),
+            reason,
+        }
+    }
+
+    fn query(index: Index, reason: String) -> Self {
+        Self {
+            index,
+            opening: None,
+            reason,
+        }
+    }
+}
+
+impl fmt::Display for IndexFailure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = &self.reason;
+        match (&self.opening, self.index) {
+            (Some(path), Index::Codex | Index::AntigravitySummaries) => write!(
+                out,
+                "cannot open {} ({reason}); falling back to file scan",
+                path.display()
+            ),
+            (None, Index::Codex) => write!(
+                out,
+                "Codex index query failed ({reason}); falling back to file scan"
+            ),
+            (None, Index::AntigravitySummaries) => {
+                write!(out, "Antigravity summaries query failed ({reason})")
+            }
+        }
+    }
+}
+
+/// The sessions one store found.
+struct Listed {
+    sessions: Vec<Session>,
+    failure: Option<IndexFailure>,
+}
+
+impl From<Vec<Session>> for Listed {
+    fn from(sessions: Vec<Session>) -> Self {
+        Self {
+            sessions,
+            failure: None,
+        }
+    }
+}
+
+/// The sessions found, with what could not be looked at: folders and files
+/// that could not be read, and indexes that could not be used.
+pub struct Discovery {
+    pub sessions: Vec<Session>,
+    pub blocked: Blocked,
+    /// In the order of `Tool::ALL`.
+    pub failures: Vec<IndexFailure>,
 }
 
 /// What every tool's store can do. Each is a type of its own and is called
 /// through `Stores`, which knows all three: nothing is dispatched at run time.
 trait Store {
     /// Sessions found by the store's own search; `blocked` collects the
-    /// folders it could not enter.
-    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Vec<Session>;
+    /// folders it could not enter. An index that failed is told even if no
+    /// sessions turn up.
+    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Listed;
 
     /// The session whose transcript is at `path`, known by nothing else.
     fn session_at(&self, path: &Path) -> Result<Session>;
@@ -124,6 +236,11 @@ trait Store {
     }
 
     fn read(&self, log: &Path, detail: Detail) -> Result<Conversation>;
+
+    /// Sessions that went on from the one in `log`, with their transcripts.
+    fn followers(&self, _log: &Path) -> Vec<(String, PathBuf)> {
+        Vec::new()
+    }
 
     /// Add what `--out` must not replace.
     fn keep(&self, kept: &mut Kept);
@@ -233,25 +350,21 @@ impl Stores {
         }
     }
 
-    /// Sessions of one tool or of all, with the folders that could not be
-    /// entered: what was found is listed all the same.
-    pub fn list(
-        &self,
-        only: Option<Tool>,
-        subagents: bool,
-        since: Option<Time>,
-    ) -> (Vec<Session>, Blocked) {
+    /// Sessions of one tool or of all, with what could not be looked at.
+    /// The caller applies `window.since`.
+    pub fn discover(&self, only: Option<Tool>, subagents: bool, window: Window) -> Discovery {
         let query = Query {
             id_prefix: "",
-            since,
             subagents,
+            window,
         };
         let mut blocked = Blocked::default();
-        let mut sessions = self.sessions(only, query, &mut blocked);
-        if let Some(since) = since {
-            sessions.retain(|session| session.updated_or_epoch() >= since);
+        let (sessions, failures) = self.sessions(only, query, &mut blocked);
+        Discovery {
+            sessions,
+            blocked,
+            failures,
         }
-        (sessions, blocked)
     }
 
     fn sessions(
@@ -259,19 +372,22 @@ impl Stores {
         only: Option<Tool>,
         query: Query<'_>,
         blocked: &mut Blocked,
-    ) -> Vec<Session> {
+    ) -> (Vec<Session>, Vec<IndexFailure>) {
         let mut sessions = Vec::new();
+        let mut failures = Vec::new();
         for tool in Tool::ALL {
             if only.is_some_and(|only| only != tool) {
                 continue;
             }
-            sessions.extend(match tool {
+            let listed = match tool {
                 Tool::Claude => self.claude.sessions(query, blocked),
                 Tool::Codex => self.codex.sessions(query, blocked),
                 Tool::Antigravity => self.antigravity.sessions(query, blocked),
-            });
+            };
+            sessions.extend(listed.sessions);
+            failures.extend(listed.failure);
         }
-        sessions
+        (sessions, failures)
     }
 
     fn session_at(&self, tool: Tool, path: &Path) -> Result<Session> {
@@ -323,10 +439,14 @@ impl Stores {
         let by_id = |id_prefix: &str, only, blocked: &mut Blocked| {
             let query = Query {
                 id_prefix,
-                since: None,
                 subagents,
+                window: Window::ALL,
             };
-            self.sessions(only, query, blocked)
+            let (sessions, failures) = self.sessions(only, query, blocked);
+            for failure in failures {
+                warn(failure);
+            }
+            sessions
         };
         let text = match reference {
             Reference::DesktopId(id) => {
@@ -396,12 +516,18 @@ impl Stores {
         let Some(session) = sessions.pop() else {
             return Err(Error::NoMatch(reference.to_string()));
         };
-        match self.locate(&session) {
-            Lookup::Found(log) => Ok(Located { session, log }),
+        let log = self.locate_log(&session)?;
+        Ok(Located { session, log })
+    }
+
+    pub fn locate_log(&self, session: &Session) -> Result<PathBuf> {
+        match self.locate(session) {
+            Lookup::Found(log) => Ok(log),
             Lookup::Blocked(folder) => Err(Error::Unreadable(folder)),
+            Lookup::OpenFileLimit(path) => Err(Error::OpenFileLimit(path)),
             Lookup::Missing => Err(Error::LogMissing {
                 tool: session.tool(),
-                id: session.id,
+                id: session.id.clone(),
             }),
         }
     }
@@ -415,11 +541,29 @@ impl Stores {
         }
     }
 
-    pub fn read(&self, located: &Located, detail: Detail) -> Result<Conversation> {
-        match located.session.tool() {
-            Tool::Claude => self.claude.read(&located.log, detail),
-            Tool::Codex => self.codex.read(&located.log, detail),
-            Tool::Antigravity => self.antigravity.read(&located.log, detail),
+    pub fn read(&self, tool: Tool, log: &Path, detail: Detail) -> Result<Conversation> {
+        match tool {
+            Tool::Claude => self.claude.read(log, detail),
+            Tool::Codex => self.codex.read(log, detail),
+            Tool::Antigravity => self.antigravity.read(log, detail),
+        }
+    }
+
+    /// Name the sessions that went on from the one in `log`. Their
+    /// transcripts are looked at too, so `--out` must not replace them.
+    pub fn link_followers(&self, tool: Tool, log: &Path, conversation: &mut Conversation) {
+        let followers = match tool {
+            Tool::Claude => self.claude.followers(log),
+            Tool::Codex => self.codex.followers(log),
+            Tool::Antigravity => self.antigravity.followers(log),
+        };
+        for (id, other) in followers {
+            // Two files can hold one session, as when one is a copy.
+            let named = Elsewhere::FollowedBy(id);
+            if !conversation.elsewhere.contains(&named) {
+                conversation.elsewhere.push(named);
+            }
+            conversation.sources.push(other);
         }
     }
 
@@ -499,7 +643,9 @@ mod tests {
 
         let located = stores.resolve_one(&id[..8], None, false).unwrap();
         assert_eq!((located.session.id.as_str(), &located.log), (id, &archived));
-        let conversation = stores.read(&located, Detail::Dialogue).unwrap();
+        let conversation = stores
+            .read(located.session.tool(), &located.log, Detail::Dialogue)
+            .unwrap();
         let document = Document::new(&located, &conversation, Detail::Dialogue, Selection::All);
         assert!(document.text().contains("### User\n\nhello there"));
         assert!(
@@ -551,14 +697,19 @@ mod tests {
 
         let error = stores.resolve_one("Parser Plan", None, false).unwrap_err();
         assert!(matches!(&error, Error::Ambiguous { sessions, .. } if sessions.len() == 2));
-        assert_eq!(error.exit(), Exit::Ambiguous);
+        assert_eq!(error.exit(), Exit::Usage);
         let error = stores
             .resolve_one("no such session", None, false)
             .unwrap_err();
         assert!(matches!(&error, Error::NoMatch(reference) if reference == "no such session"));
         assert_eq!(error.exit(), Exit::NotFound);
-        assert_eq!(stores.list(None, false, None).0.len(), 2);
-        assert_eq!(stores.list(Some(Tool::Antigravity), false, None).0.len(), 0);
+        let all = stores.discover(None, false, Window::ALL);
+        assert_eq!((all.sessions.len(), all.failures.len()), (2, 0));
+        let antigravity = stores.discover(Some(Tool::Antigravity), false, Window::ALL);
+        assert_eq!(
+            (antigravity.sessions.len(), antigravity.failures.len()),
+            (0, 0)
+        );
     }
 
     #[test]

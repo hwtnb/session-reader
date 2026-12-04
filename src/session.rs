@@ -62,6 +62,15 @@ pub enum Origin {
     Antigravity,
 }
 
+/// Whether a session was in a folder, as far as its store could tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed {
+    Inside,
+    Outside,
+    /// Not in a known folder, but its store could not tell all of them.
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub origin: Origin,
@@ -79,6 +88,13 @@ pub struct Session {
     pub cwd: Option<String>,
     /// Earlier working directories, matched by `--cwd`.
     pub other_cwds: Vec<String>,
+    /// Whether it may have been in folders besides these: a source the store
+    /// reads them from could not be read. Each store sets it where it knows
+    /// that: Claude when a desktop record or the transcript could not be read,
+    /// Codex when its index lacks the folder or could not be used, and
+    /// Antigravity when it has no folder and its summaries are missing or
+    /// could not be read.
+    pub cwds_incomplete: bool,
     pub updated: Option<Time>,
 }
 
@@ -92,6 +108,7 @@ impl Session {
             preview: None,
             cwd: None,
             other_cwds: Vec::new(),
+            cwds_incomplete: false,
             updated: None,
         }
     }
@@ -124,11 +141,19 @@ impl Session {
     }
 
     /// Whether it is, or was, in a folder whose path contains lowercase text.
-    pub fn in_cwd(&self, wanted: &str) -> bool {
-        self.cwd
+    pub fn in_cwd(&self, wanted: &str) -> Placed {
+        if self
+            .cwd
             .iter()
             .chain(&self.other_cwds)
             .any(|cwd| cwd.to_lowercase().contains(wanted))
+        {
+            Placed::Inside
+        } else if self.cwds_incomplete {
+            Placed::Unknown
+        } else {
+            Placed::Outside
+        }
     }
 
     /// When it was updated, for ordering and `--since`: a session with no

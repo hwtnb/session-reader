@@ -17,8 +17,8 @@ use crate::store::MatchedBy;
 pub enum Exit {
     Done = 0,
     Failed = 1,
-    /// A reference matched several sessions.
-    Ambiguous = 2,
+    /// Invalid usage or a reference that matched several sessions.
+    Usage = 2,
     NotFound = 3,
 }
 
@@ -32,6 +32,7 @@ impl From<Exit> for ExitCode {
 pub enum Error {
     ArgumentsNotUtf8,
     EmptyReference,
+    EmptyQuery,
     LinkWithoutId(String),
     NotATranscript(PathBuf),
     NoMatch(String),
@@ -53,6 +54,7 @@ pub enum Error {
     },
     /// A file or folder of a store that exists but may not be read.
     Unreadable(PathBuf),
+    OpenFileLimit(PathBuf),
     Damaged(PathBuf),
     Turns(String),
     Since,
@@ -70,11 +72,12 @@ impl Error {
             Error::NoMatch(_)
             | Error::DesktopSessionWithoutLog { .. }
             | Error::LogMissing { .. } => Exit::NotFound,
-            Error::Ambiguous { .. } => Exit::Ambiguous,
+            Error::Ambiguous { .. } | Error::EmptyQuery => Exit::Usage,
             Error::ArgumentsNotUtf8
             | Error::EmptyReference
             | Error::LinkWithoutId(_)
             | Error::NotATranscript(_)
+            | Error::OpenFileLimit(_)
             | Error::Unreadable(_)
             | Error::Damaged(_)
             | Error::Turns(_)
@@ -90,6 +93,7 @@ impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::ArgumentsNotUtf8 => out.write_str("arguments must be valid UTF-8"),
+            Error::EmptyQuery => out.write_str("search query is empty"),
             Error::EmptyReference => out.write_str("empty session reference"),
             Error::LinkWithoutId(link) => write!(out, "no session id found in link: {link}"),
             Error::NotATranscript(path) => write!(
@@ -125,7 +129,7 @@ impl fmt::Display for Error {
                 "{} session {id} is listed but its transcript file is missing",
                 tool.label()
             ),
-            Error::Unreadable(path) => write!(
+            Error::OpenFileLimit(path) | Error::Unreadable(path) => write!(
                 out,
                 "cannot read {}; check that this process may read it",
                 path.display()

@@ -131,6 +131,9 @@ impl Read for Frames {
 /// A truncated frame is damaged; an OS read failure, even inside the decoder,
 /// means the file itself could not be read.
 fn read_error(path: &Path, error: io::Error) -> Error {
+    if crate::files::too_many_open_files(&error) {
+        return Error::OpenFileLimit(path.to_path_buf());
+    }
     if error.kind() == io::ErrorKind::InvalidData && error.raw_os_error().is_none() {
         return Error::Damaged(path.to_path_buf());
     }

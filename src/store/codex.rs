@@ -8,8 +8,11 @@ use regex::Regex;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
-use super::{Kept, Lookup, Query, Store, UUID_FULL_RE, UUID_RE, session_from_path, sqlite};
-use crate::error::{Error, Result, warn};
+use super::{
+    Index, IndexFailure, Kept, Listed, Lookup, Query, Store, UUID_FULL_RE, UUID_RE,
+    session_from_path, sqlite,
+};
+use crate::error::{Error, Result};
 use crate::event::{
     Call, Conversation, Detail, Earlier, Entry, Event, ToolResult, flatten_content,
 };
@@ -296,12 +299,11 @@ fn events(kind: &str, payload: Option<&Value>, detail: Detail) -> Vec<Event> {
             let id = str_field(fields, "call_id");
             Some(Event::Call(Call::new(input, name, id, detail)))
         }
-        _ if ptype.ends_with("_output") => {
-            let (text, exit_code) = output(fields.get("output"));
-            let mut result = ToolResult::new(&text, str_field(fields, "call_id"), detail);
-            result.exit_code = exit_code;
-            Some(Event::Result(result))
-        }
+        _ if ptype.ends_with("_output") => Some(Event::Result(ToolResult::new(
+            str_field(fields, "call_id"),
+            detail,
+            || output(fields.get("output")),
+        ))),
         _ => None,
     });
     events
@@ -352,11 +354,15 @@ impl Codex {
         self.root.join("session_index.jsonl")
     }
 
-    /// The index with the highest version.
-    fn index(&self, report: bool, blocked: &mut Blocked) -> Option<Connection> {
+    /// The index with the highest version; none when there is none.
+    fn index(
+        &self,
+        blocked: &mut Blocked,
+    ) -> std::result::Result<Option<Connection>, IndexFailure> {
         static NAME_RE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"state_([0-9]+)\.sqlite$").unwrap());
-        self.indexes(blocked)
+        let path = self
+            .indexes(blocked)
             .into_iter()
             .filter_map(|path| {
                 let version = NAME_RE.captures(&path.to_string_lossy())?[1]
@@ -364,8 +370,19 @@ impl Codex {
                     .ok()?;
                 Some((version, path))
             })
-            .max_by_key(|(version, _)| *version)
-            .and_then(|(_, path)| sqlite::open(&path, report))
+            .max_by_key(|(version, _)| *version);
+        let Some((_, path)) = path else {
+            return Ok(None);
+        };
+        match path.metadata() {
+            Ok(attrs) if attrs.is_file() => {}
+            // Let SQLite report an inaccessible target through the usual fallback.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            _ => return Ok(None),
+        }
+        sqlite::open(&path)
+            .map(Some)
+            .map_err(|error| IndexFailure::opening(Index::Codex, &path, sqlite::reason(&error)))
     }
 
     /// Where rollouts are, with the pattern that finds `name` there.
@@ -464,28 +481,44 @@ impl Codex {
                 let names = dedupe(names.get(&id).cloned());
                 let mut session = Session::new(origin, id, Some(path));
                 session.names = names;
+                session.cwds_incomplete = true;
                 session.updated = updated;
                 session
             })
             .collect()
     }
 
-    /// Threads as the index lists them.
-    fn threads_in_index(con: &Connection, query: Query<'_>) -> rusqlite::Result<Vec<Session>> {
+    /// Threads as the index tells of them; the reason when it cannot.
+    fn threads_in_index(
+        con: &Connection,
+        query: Query<'_>,
+    ) -> std::result::Result<Vec<Session>, String> {
+        let reason = |error: rusqlite::Error| sqlite::reason(&error);
+        let columns = Self::thread_columns(con).map_err(reason)?;
+        if !["id", "rollout_path"]
+            .iter()
+            .all(|needed| columns.iter().any(|column| column == needed))
+        {
+            return Err("threads table has no id/rollout_path".to_string());
+        }
+        Self::read_threads(con, query, &columns).map_err(reason)
+    }
+
+    fn thread_columns(con: &Connection) -> rusqlite::Result<Vec<String>> {
         let mut columns = Vec::new();
         let mut info = con.prepare("pragma table_info(threads)")?;
         let mut rows = info.query([])?;
         while let Some(row) = rows.next()? {
             columns.push(sqlite::text(row.get_ref(1)?));
         }
-        if !["id", "rollout_path"]
-            .iter()
-            .all(|needed| columns.iter().any(|column| column == needed))
-        {
-            return Err(rusqlite::Error::InvalidColumnName(
-                "threads table has no id/rollout_path".to_string(),
-            ));
-        }
+        Ok(columns)
+    }
+
+    fn read_threads(
+        con: &Connection,
+        query: Query<'_>,
+        columns: &[String],
+    ) -> rusqlite::Result<Vec<Session>> {
         // Older versions of the index lack some of these.
         let col = |name: &str, default: &str| {
             if columns.iter().any(|column| column == name) {
@@ -541,6 +574,7 @@ impl Codex {
                     .chain((short_title != preview).then_some(short_title)),
             );
             session.cwd = non_empty(cwd);
+            session.cwds_incomplete = session.cwd.is_none();
             session.updated = updated;
             session.preview = non_empty(preview);
             sessions.push(session);
@@ -559,16 +593,24 @@ impl Codex {
             }
             Ok(paths)
         };
-        self.index(false, &mut Blocked::default())
-            .and_then(|con| read(con).ok())
-            .unwrap_or_default()
+        match self.index(&mut Blocked::default()) {
+            Ok(Some(con)) => read(con).unwrap_or_default(),
+            Ok(None) | Err(_) => Vec::new(),
+        }
     }
 }
 
 impl Store for Codex {
-    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Vec<Session> {
-        let Some(con) = self.index(true, blocked) else {
-            return self.threads_in_files(query.id_prefix, blocked);
+    fn sessions(&self, query: Query<'_>, blocked: &mut Blocked) -> Listed {
+        let con = match self.index(blocked) {
+            Ok(Some(con)) => con,
+            Ok(None) => return self.threads_in_files(query.id_prefix, blocked).into(),
+            Err(failure) => {
+                return Listed {
+                    sessions: self.threads_in_files(query.id_prefix, blocked),
+                    failure: Some(failure),
+                };
+            }
         };
         match Self::threads_in_index(&con, query) {
             Ok(mut sessions) => {
@@ -577,7 +619,7 @@ impl Store for Codex {
                     if UUID_FULL_RE.is_match(query.id_prefix)
                         && sessions.iter().any(|session| session.id == query.id_prefix)
                     {
-                        return sessions;
+                        return sessions.into();
                     }
                     // Threads the index has not caught up with still count,
                     // or a prefix could look unique when it is not.
@@ -588,14 +630,12 @@ impl Store for Codex {
                         .collect();
                     sessions.extend(unindexed);
                 }
-                sessions
+                sessions.into()
             }
-            Err(error) => {
-                warn(format_args!(
-                    "Codex index query failed ({error}); falling back to file scan"
-                ));
-                self.threads_in_files(query.id_prefix, blocked)
-            }
+            Err(reason) => Listed {
+                sessions: self.threads_in_files(query.id_prefix, blocked),
+                failure: Some(IndexFailure::query(Index::Codex, reason)),
+            },
         }
     }
 
@@ -667,6 +707,7 @@ impl Store for Codex {
             let found = match found {
                 Lookup::Found(found) => found,
                 Lookup::Blocked(folder) => return Err(Error::Unreadable(folder)),
+                Lookup::OpenFileLimit(path) => return Err(Error::OpenFileLimit(path)),
                 Lookup::Missing => {
                     earlier.push(Earlier::Incomplete(format!(
                         "log {} (records before {before}) was not found",

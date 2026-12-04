@@ -579,6 +579,41 @@ class ClaudeTests(StoreFixture):
             self.assertEqual(code, 0, err)
             self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [CLAUDE_ID], ref)
 
+    def test_desktop_record_without_object_resolves_by_filename(self):
+        local_id = "local_22222222-2222-4222-8222-222222222223"
+        folder = os.path.dirname(sr.claude_desktop_records()[0])
+        path = os.path.join(folder, local_id + ".json")
+        self.addCleanup(os.remove, path)
+        error = "Claude desktop session %s (untitled) has no transcript file under %s\n" % (
+            local_id, os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects"))
+        for record in (None, [], "text", 42, False, {}):
+            with self.subTest(record=record):
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(record, handle)
+                self.assertEqual(self.run_cli("resolve", local_id, "--json"), (3, "", error))
+
+    def test_nonobject_desktop_copy_keeps_the_valid_records_cwd(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, SESSION_READER_CLAUDE_DESKTOP_DIR=root):
+            paths = []
+            for profile in ("first", "second"):
+                folder = os.path.join(root, "claude-code-sessions", profile, "org")
+                os.makedirs(folder)
+                paths.append(os.path.join(folder, CLAUDE_LOCAL + ".json"))
+            valid = {"cliSessionId": CLAUDE_ID, "cwd": "/work/moved"}
+            for records in ((valid, None), (None, valid)):
+                with self.subTest(records=records):
+                    for path, record in zip(paths, records):
+                        with open(path, "w", encoding="utf-8") as handle:
+                            json.dump(record, handle)
+                    args = ("--tool", "claude", "--cwd", "/work/moved")
+                    code, out, err = self.run_cli("list", "--json", *args)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertEqual([(row["id"], row["cwd"]) for row in json.loads(out)], [(CLAUDE_ID, "/work/moved")])
+                    code, out, err = self.run_cli("search", "Refactor the tokenizer", *args)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn("1 session matched", out)
+                    self.assertIn("- cwd: /work/moved", out)
+
     def test_desktop_id_belongs_to_claude_alone(self):
         code, out, err = self.run_cli("resolve", CLAUDE_LOCAL, "--tool", "claude", "--json")
         self.assertEqual(code, 0, err)
@@ -1722,7 +1757,8 @@ class ReviewFindingTests(StoreFixture):
             # Looking up what to protect is silent about what cannot be read.
             free = os.path.join(place, "free.md")
             shutil.copyfile(log, free)
-            self.assertEqual(self.run_cli(log, "--out", free)[::2], (0, ""))
+            code, _, err = self.run_cli(log, "--out", free)
+            self.assertEqual((code, err), (0, ""))
 
     @unittest.skipIf(os.name == "nt", "symlinks")
     def test_out_may_replace_a_file_behind_a_link_that_leads_to_no_log(self):
@@ -2499,6 +2535,344 @@ class ListTests(StoreFixture):
         self.assertEqual([s["id"] for s in json.loads(out)], [AGY_ID])
 
 
+class SearchTests(StoreFixture):
+    def log(self, folder, sid, records):
+        project = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", folder)
+        self.addCleanup(shutil.rmtree, project)
+        path = os.path.join(project, sid + ".jsonl")
+        write_jsonl(path, [dict(r, sessionId=sid, cwd="/work/" + folder) for r in records])
+        return path
+
+    def test_search_usage_and_reserved_name(self):
+        for args in [(), ("",), ("　\t",), ("two", "phrases"), ("one", "--json"), ("one", "--limit", "-1"), ("-1",), ("-1", "--")]:
+            code, out, _ = self.run_cli("search", *args)
+            self.assertEqual((code, out), (2, ""), args)
+        self.assertEqual(self.run_cli("search", "--tool", "claude", "--", "-1")[0], 3)
+        self.log("named", "aaaa0000-0000-4000-8000-000000000001", [
+            {"type": "custom-title", "customTitle": "search"}, {"type": "user", "message": {"content": "hello"}}])
+        self.assertIn("### User\n\nhello", self.run_cli("show", "search")[1])
+
+    def test_search_turns_use_show_boundaries_and_only_spoken_text(self):
+        code, out, err = self.run_cli("search", "質問B", "--tool", "claude")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("- Turn 2, user: 質問B\n", out)
+        for phrase in ("Preamble before", "考え中", "Mixed records", "orphan output", "src/lib.rs",
+                       "Summary of everything", "hidden", "Tests Tests added"):
+            self.assertEqual(self.run_cli("search", phrase, "--tool", "claude")[0], 3, phrase)
+
+    def test_search_ascii_unicode_and_excerpt_edges(self):
+        sid = "aaaa0000-0000-4000-8000-000000000002"
+        self.log("excerpt", sid, [
+            {"type": "user", "message": {"content": "😀" * 30 + "Straße\n ＬＴＯ " + "終" * 100}},
+            {"type": "assistant", "message": {"content": "STRASSE LTO repeated"}},
+            {"type": "user", "message": {"content": "表記 ｶﾞ  END"}},
+        ])
+        code, out, err = self.run_cli("search", "STRASSE lto", "--cwd", "excerpt")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-1], "- Turn 1, user: …" + "😀" * 24 + "Straße ＬＴＯ " + "終" * 61 + "…")
+        self.assertIn("- Turn 2, user: 表記 ガ end\n", self.run_cli("search", "ガ", "--cwd", "excerpt")[1])
+
+    def test_search_retains_final_matching_turns_and_caps_numbers(self):
+        sid = "aaaa0000-0000-4000-8000-000000000003"
+        records = []
+        for _ in range(15):
+            records.extend([{"type": "user", "message": {"content": "find me"}},
+                            {"type": "assistant", "message": {"content": "find me again"}}])
+        path = self.log("many", sid, records)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write('{"type":"user"')
+        code, out, err = self.run_cli("search", "find me", "--cwd", "many", "--limit", "1")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("1 session matched (1 session examined).", out)
+        self.assertEqual(out.count("- Turn "), 3)
+        self.assertTrue(out.endswith("- 12 more turns: 4, 5, 6, 7, 8, …, 11, 12, 13, 14, 15\n"))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_search_distinguishes_unreadable_cwd_index_from_a_miss(self):
+        args = ("search", "Run the test suite", "--tool", "codex", "--cwd", "/work/beta")
+        self.assertEqual(self.run_cli(*args)[0], 0)
+        index = os.path.join(self.env["CODEX_HOME"], "state_5.sqlite")
+        os.chmod(index, 0)
+        try:
+            code, out, err = self.run_cli(*args)
+        finally:
+            os.chmod(index, 0o600)
+        self.assertEqual(code, 1)
+        self.assertIn("No session matched (0 sessions examined; some locations could not be searched).", out)
+        self.assertEqual(err, "session-reader: cannot open %s (unable to open database file); falling back to file scan\n" % index)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs enforced directory permissions and symlinks")
+    def test_search_with_an_inaccessible_linked_index(self):
+        with tempfile.TemporaryDirectory() as root:
+            store, target = (os.path.join(root, part) for part in ("codex", "disk"))
+            os.mkdir(store)
+            os.mkdir(target)
+            index = os.path.join(store, "state_5.sqlite")
+            real = os.path.join(target, "state.sqlite")
+            os.symlink(real, index)
+            args = ("search", "置換後の本文", "--tool", "codex", "--cwd", "/work")
+            with mock.patch.dict(os.environ, CODEX_HOME=store):
+                code, out, err = self.run_cli(*args)
+                self.assertEqual((code, err), (3, ""))
+                self.assertIn("No session matched (0 sessions examined).", out)
+                with contextlib.closing(sqlite3.connect(real)) as db, db:
+                    db.execute("create table threads (id text, rollout_path text, cwd text)")
+                    db.execute("insert into threads values (?,?,?)", (CODEX_MOVED, self.moved_path, "/work"))
+                code, _, err = self.run_cli(*args)
+                self.assertEqual((code, err), (0, ""))
+                os.chmod(target, 0)
+                try:
+                    code, out, err = self.run_cli(*args)
+                finally:
+                    os.chmod(target, 0o700)
+                self.assertEqual(code, 1)
+                self.assertIn("No session matched (0 sessions examined; some locations could not be searched).", out)
+                self.assertIn("cannot open " + index, err)
+
+    def test_failed_index_can_hide_a_rollout_even_with_zero_candidates(self):
+        for outside in (True, False):
+            with self.subTest(outside=outside), tempfile.TemporaryDirectory() as root:
+                store = os.path.join(root, "codex")
+                os.mkdir(store)
+                folder = root if outside else os.path.join(store, "sessions", "2000", "01", "01")
+                path = os.path.join(folder, "rollout-2000-01-01T00-00-00-%s.jsonl" % CODEX_ID)
+                write_jsonl(path, [{"type": "response_item", "payload": {"type": "message", "role": "user",
+                                    "content": [{"type": "input_text", "text": "needle"}]}}])
+                os.utime(path, (1000000000, 1000000000))
+                args = ["search", "needle", "--tool", "codex"]
+                if not outside:
+                    args.extend(["--since", "2026-01-01"])
+                index = os.path.join(store, "state_5.sqlite")
+                with mock.patch.dict(os.environ, CODEX_HOME=store):
+                    code, _, err = self.run_cli(*args)
+                    self.assertEqual((code, err), (3, ""))
+                    with contextlib.closing(sqlite3.connect(index)) as db, db:
+                        db.execute("create table threads (id text, rollout_path text, updated_at integer)")
+                        db.execute("insert into threads values (?,?,?)", (CODEX_ID, path, 1800000000))
+                    code, _, err = self.run_cli(*args)
+                    self.assertEqual((code, err), (0, ""))
+                    if outside:
+                        with open(index, "wb") as handle:
+                            handle.write(b"invalid database")
+                    else:
+                        with contextlib.closing(sqlite3.connect(index)) as db, db:
+                            db.execute("alter table threads rename to old_threads")
+                    code, out, err = self.run_cli(*args)
+                    self.assertEqual(code, 1)
+                    self.assertIn("0 sessions examined; some locations could not be searched", out)
+                    self.assertIn("falling back to file scan", err)
+                    if not outside:
+                        code, out, _ = self.run_cli("search", "needle", "--tool", "codex")
+                        self.assertEqual(code, 0)
+                        self.assertIn("1 session matched (1 session examined; some locations could not be searched)", out)
+
+    def test_indexed_row_with_unknown_cwd_only_affects_a_cwd_filter(self):
+        index = os.path.join(self.env["CODEX_HOME"], "state_99.sqlite")
+        self.addCleanup(os.remove, index)
+        args = ("search", "置換後の本文", "--tool", "codex")
+        with contextlib.closing(sqlite3.connect(index)) as db:
+            db.execute("create table threads (id text, rollout_path text, cwd text)")
+            db.execute("insert into threads values (?,?,?)", (CODEX_MOVED, self.moved_path, "/elsewhere"))
+            db.commit()
+            code, _, err = self.run_cli(*args, "--cwd", "beta")
+            self.assertEqual((code, err), (3, ""))
+            for cwd in (None, ""):
+                with self.subTest(cwd=cwd):
+                    db.execute("update threads set cwd=?", (cwd,))
+                    db.commit()
+                    code, out, err = self.run_cli(*args, "--cwd", "beta")
+                    self.assertEqual((code, err), (1, ""))
+                    self.assertIn("0 sessions examined; some locations could not be searched", out)
+                    code, _, err = self.run_cli(*args)
+                    self.assertEqual((code, err), (0, ""))
+
+    def test_summaries_warning_respects_date_cwd_and_limit(self):
+        winner = self.log("winner", "aaaa0000-0000-4000-8000-000000000009",
+                          [{"type": "user", "message": {"content": "needle"}}])
+        os.utime(winner, (1800000000, 1800000000))
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, SESSION_READER_ANTIGRAVITY_DIR=root):
+            path = os.path.join(root, "brain", AGY_ID, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(path, [{"type": "USER_INPUT", "content": "needle"}])
+            os.utime(path, (0, 0))
+            with contextlib.closing(sqlite3.connect(os.path.join(root, "conversation_summaries.db"))) as db, db:
+                db.execute("create table conversation_summaries (conversation_id text)")
+            args = ("search", "needle", "--limit", "1")
+            code, _, err = self.run_cli(*args, "--tool", "antigravity", "--since", "2026-01-01")
+            self.assertEqual((code, err), (3, ""))
+            for cwd in ([], ["--cwd", "winner"]):
+                code, out, err = self.run_cli(*args, *cwd)
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotIn("some locations could not be searched", out)
+            os.utime(path, (1900000000, 1900000000))
+            for cwd in ([], ["--cwd", "winner"]):
+                code, out, err = self.run_cli(*args, *cwd)
+                self.assertEqual(code, 0)
+                self.assertEqual("some locations could not be searched" in out, bool(cwd))
+                self.assertEqual(err, "session-reader: Antigravity summaries query failed (no such column: title)\n")
+
+    def test_search_with_an_unusable_index_schema_reports_incomplete_coverage(self):
+        index = os.path.join(self.env["CODEX_HOME"], "state_99.sqlite")
+        with contextlib.closing(sqlite3.connect(index)) as db, db:
+            db.execute("create table threads (id text)")
+        self.addCleanup(os.remove, index)
+        code, out, err = self.run_cli("search", "Run the test suite", "--tool", "codex", "--cwd", "beta")
+        self.assertEqual(code, 1)
+        self.assertIn("some locations could not be searched", out)
+        self.assertEqual(err, "session-reader: Codex index query failed (threads table has no id/rollout_path); "
+                         "falling back to file scan\n")
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_search_cwd_from_an_unreadable_claude_desktop_record(self):
+        args = ("search", "Refactor the tokenizer", "--tool", "claude", "--cwd", "/work/moved")
+        self.assertEqual(self.run_cli(*args)[0], 0)
+        desktop = sr.claude_desktop_records()[0]
+        os.chmod(desktop, 0)
+        try:
+            code, out, _ = self.run_cli(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("0 sessions examined; some locations could not be searched", out)
+            self.assertEqual(self.run_cli("search", "Refactor the tokenizer", "--tool", "claude")[0], 0)
+        finally:
+            os.chmod(desktop, 0o600)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_search_reports_only_relevant_blocked_paths_in_string_order(self):
+        records = [{"type": "user", "message": {"content": "needle"}}]
+        winner = self.log("winner", "aaaa0000-0000-4000-8000-000000000006", records)
+        older = self.log("a", "aaaa0000-0000-4000-8000-000000000007", records)
+        folder = os.path.dirname(self.log("a-b", "aaaa0000-0000-4000-8000-000000000008", records))
+        os.utime(older, (1700000000, 1700000000))
+        os.utime(winner, (1800000000, 1800000000))
+        args = ("--tool", "claude", "--cwd", "winner", "--limit", "1")
+        os.chmod(older, 0)
+        self.addCleanup(os.chmod, older, 0o600)
+        code, out, err = self.run_cli("search", "needle", *args)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("1 session matched (1 session examined).", out)
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        warning = "session-reader: cannot read %s; the search may be incomplete\n"
+        self.assertEqual(self.run_cli("search", "needle", *args)[2], warning % folder)
+        code, out, err = self.run_cli("search", "absent", *args)
+        self.assertEqual((code, err), (1, warning % folder + warning % older))
+        os.utime(older, (1900000000, 1900000000))
+        self.assertEqual(self.run_cli("search", "needle", *args)[2], warning % folder + warning % older)
+
+    @unittest.skipIf(os.name == "nt", "needs a file descriptor limit")
+    def test_search_keeps_all_matches_under_a_low_descriptor_limit(self):
+        import resource
+        with tempfile.TemporaryDirectory(dir=os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects")) as folder:
+            for i in range(8):
+                path = os.path.join(folder, "aaaa0000-0000-4000-8000-%012d.jsonl" % i)
+                write_jsonl(path, [{"cwd": "/work/limited", "type": "user", "message": {"content": "limited needle"}}])
+                with open(path, "ab") as handle:
+                    handle.write((b'{"type":"ignored","text":"' + b'x' * 400 + b'"}\n') * 2000)
+            command = [BIN] if BIN else [sys.executable, SCRIPT]
+            args = ["search", "limited needle", "--cwd", "limited", "--tool", "claude", "--limit", "0"]
+            done = subprocess.run(command + args, capture_output=True, encoding="utf-8",
+                                  preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (6, 6)))
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            self.assertIn("8 sessions matched (8 sessions examined).", done.stdout)
+            self.assertEqual(done.stdout.count("- Turn 1, user: limited needle"), 8)
+
+    def test_search_names_source_even_when_other_copy_is_filtered(self):
+        sid = "aaaa0000-0000-4000-8000-000000000004"
+        records = [{"type": "user", "message": {"content": "copied question"}}]
+        a = self.log("copy-a", sid, records)
+        b = self.log("copy-b", sid, records)
+        os.utime(a, (1_700_000_000, 1_700_000_000))
+        os.utime(b, (1_800_000_000, 1_800_000_000))
+        for args in [("--cwd", "copy-b"), ("--since", "2026-01-01")]:
+            code, out, err = self.run_cli("search", "copied question", "--tool", "claude", *args)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("- source: " + b + "\n", out)
+            self.assertNotIn(a, out)
+
+    def test_search_linked_sessions_and_missing_logs(self):
+        args = ("--tool", "codex", "--cwd", "linked", "--limit", "0")
+        code, out, err = self.run_cli("search", "親の質問", *args)
+        self.assertEqual(code, 0)
+        self.assertIn("2 sessions matched (4 sessions examined; 1 could not be read).", out)
+        self.assertIn(CODEX_LOST, err)
+        self.assertEqual(out.count("- Turn 1, user: 親の質問"), 2)
+        self.assertLess(out.index(CODEX_CHAIN), out.index(CODEX_PARENT))
+        code, out, err = self.run_cli("search", "書き直した質問", *args)
+        self.assertIn("- Turn 3, user: 書き直した質問", out)
+        code, out, err = self.run_cli("search", "unmatched", *args)
+        self.assertEqual(code, 1)
+        self.assertIn("No session matched (4 sessions examined; 1 could not be read).", out)
+
+    def test_search_subagents_and_zero_candidates(self):
+        args = ("--tool", "codex", "--cwd", "BETA")
+        self.assertEqual(self.run_cli("search", "in the subagent", *args)[0], 3)
+        self.assertIn(CODEX_SUB_ID, self.run_cli("search", "in the subagent", *args, "--all")[1])
+        self.assertEqual(self.run_cli("search", "never", *args, "--since", "2099-01-01"),
+                         (3, "# Search: never\n\nNo session matched (0 sessions examined).\n", ""))
+
+    def test_search_antigravity_attached_context_and_role(self):
+        code, out, err = self.run_cli("search", "引用された一節", "--cwd", "gamma")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("- Turn 2, user:", out)
+        self.assertIn("引用された一節", out)
+        self.assertNotIn("- source:", out)
+        code, out, err = self.run_cli("search", "回答 4", "--cwd", "gamma")
+        self.assertIn("- Turn 4, assistant:", out)
+
+    def test_search_uses_available_history_and_warns_when_the_parent_is_missing(self):
+        path = sr.codex_locate(CODEX_BASE_GONE)
+        db = os.path.join(self.env["CODEX_HOME"], "state_5.sqlite")
+        with contextlib.closing(sqlite3.connect(db)) as con, con:
+            con.execute("insert into threads (id, rollout_path, cwd) values (?, ?, ?)",
+                        (CODEX_BASE_GONE, path, "/work/missing-start"))
+        try:
+            for phrase, status in [("前半のない質問", 0), ("unknown", 1)]:
+                code, out, err = self.run_cli("search", phrase, "--cwd", "missing-start")
+                self.assertEqual(code, status)
+                self.assertIn("1 session examined; 1 could not be read", out)
+                self.assertIn("earlier history is incomplete", err)
+                if status == 0:
+                    self.assertIn("- Turn 1, user: 前半のない質問", out)
+        finally:
+            with contextlib.closing(sqlite3.connect(db)) as con, con:
+                con.execute("delete from threads where id=?", (CODEX_BASE_GONE,))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs enforced permissions")
+    def test_search_reports_blocked_discovery_separately_from_examined_sessions(self):
+        path = self.log("locked", "aaaa0000-0000-4000-8000-000000000005", [
+            {"type": "user", "message": {"content": "private question"}}])
+        folder = os.path.dirname(path)
+        for blocked in (path, folder):
+            with self.subTest(blocked=blocked):
+                os.chmod(blocked, 0)
+                try:
+                    code, out, err = self.run_cli("search", "private question", "--tool", "claude", "--cwd", "locked")
+                    self.assertEqual(code, 1)
+                    self.assertIn("0 sessions examined; some locations could not be searched", out)
+                    self.assertIn("cannot read " + blocked, err)
+                finally:
+                    os.chmod(blocked, 0o700)
+
+    @unittest.skipUnless(can_zst(), "needs zstd")
+    def test_search_discards_a_damaged_session_and_warnings_after_limit(self):
+        # Four candidates in one batch. The first matches; the last is damaged.
+        with contextlib.closing(sqlite3.connect(os.path.join(self.env["CODEX_HOME"], "state_5.sqlite"))) as con:
+            path = con.execute("select rollout_path from threads where id=?", (CODEX_ID,)).fetchone()[0] + ".zst"
+        size = os.path.getsize(path)
+        self.addCleanup(os.truncate, path, size)
+        with open(path, "ab") as handle:
+            handle.write(b"broken")
+        args = ("--tool", "codex", "--cwd", "beta")
+        code, out, err = self.run_cli("search", "All tests pass", *args, "--limit", "1")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("1 of 4 sessions examined; stopped at --limit 1", out)
+        self.assertIn(CODEX_PAIR_INDEXED, out)
+        code, out, err = self.run_cli("search", "All tests pass", *args)
+        self.assertEqual(code, 0)
+        self.assertIn("3 sessions matched (4 sessions examined; 1 could not be read).", out)
+        self.assertNotIn(CODEX_ID, out)
+        self.assertIn("cannot decompress " + path, err)
+
+
 @unittest.skipUnless(BIN, "set SESSION_READER_BIN to compare the binary with the Python script")
 class ParityTests(StoreFixture):
     """The binary and the script must print the same bytes and exit the same way."""
@@ -2545,6 +2919,14 @@ class ParityTests(StoreFixture):
                 with open(target, encoding="utf-8") as handle:
                     written.append((code, out.replace(target, "<target>"), err, handle.read()))
             self.assertEqual(written[0], written[1], ref)
+
+    def test_search(self):
+        for args in [
+            ("親の質問", "--limit", "0"), ("Ｑ", "--tool", "claude"), ("回答", "--tool", "antigravity"),
+            ("first twin", "--cwd", "beta", "--limit", "1"), ("All tests pass", "--cwd", "beta", "--all"),
+            ("absent", "--cwd", "linked"), ("　",),
+        ]:
+            self.same("search", *args)
 
     def test_resolve_and_list(self):
         for argv in (

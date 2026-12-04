@@ -12,6 +12,7 @@ mod json;
 mod lines;
 mod out;
 mod render;
+mod search;
 mod session;
 mod store;
 mod text;
@@ -29,16 +30,17 @@ use error::{Error, Exit, Result};
 use event::{Conversation, Detail};
 use out::{Destination, Output};
 use render::{Document, Selection};
-use session::{Row, Tool, sort_newest_first, table};
-use store::{Lookup, Matches, Stores};
+use session::{Placed, Row, Tool, sort_newest_first, table};
+use store::{Discovery, Lookup, Matches, Older, Stores, Window};
 use text::{char_len, norm, thousands};
 
 const INLINE_LIMIT: usize = 20000;
 /// What the first argument is when it is not a reference to show.
-const COMMANDS: [&str; 8] = [
+const COMMANDS: [&str; 9] = [
     "show",
     "resolve",
     "list",
+    "search",
     "help",
     "-h",
     "--help",
@@ -66,6 +68,8 @@ enum Command {
     Resolve(ResolveArgs),
     /// List recent sessions
     List(ListArgs),
+    /// Find a phrase in user and assistant messages across sessions
+    Search(search::SearchArgs),
 }
 
 #[derive(Args)]
@@ -73,7 +77,7 @@ struct Scope {
     /// Limit the search to one tool
     #[arg(long, value_enum)]
     tool: Option<Tool>,
-    /// Include Codex subagent threads in name searches and lists
+    /// Include Codex subagent threads in searches and lists
     #[arg(long)]
     all: bool,
 }
@@ -136,18 +140,44 @@ struct ResolveArgs {
 }
 
 #[derive(Args)]
-struct ListArgs {
-    #[command(flatten)]
-    scope: Scope,
-    /// Substring of the session name
-    #[arg(long)]
-    query: Option<String>,
+struct ListFilters {
     /// Substring of the working directory
     #[arg(long)]
     cwd: Option<String>,
     /// Updated on or after YYYY-MM-DD
     #[arg(long)]
     since: Option<String>,
+}
+
+impl ListFilters {
+    fn since(&self) -> Option<time::Time> {
+        given(&self.since).and_then(time::local_midnight)
+    }
+
+    fn retain_since(
+        &self,
+        sessions: &mut Vec<session::Session>,
+        since: Option<time::Time>,
+    ) -> Result<()> {
+        if given(&self.since).is_some() && since.is_none() {
+            return Err(Error::Since);
+        }
+        if let Some(since) = since {
+            sessions.retain(|session| session.updated_or_epoch() >= since);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+struct ListArgs {
+    #[command(flatten)]
+    scope: Scope,
+    /// Substring of the session name
+    #[arg(long)]
+    query: Option<String>,
+    #[command(flatten)]
+    filters: ListFilters,
     /// List at most so many; 0 for all
     #[arg(long, default_value_t = 20)]
     limit: usize,
@@ -167,7 +197,9 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
     // Before anything is read, so that a slip costs nothing.
     let selection = args.selection()?;
     let located = stores.resolve_one(&args.reference, args.scope.tool, args.scope.all)?;
-    let conversation = stores.read(&located, args.detail)?;
+    let tool = located.session.tool();
+    let mut conversation = stores.read(tool, &located.log, args.detail)?;
+    stores.link_followers(tool, &located.log, &mut conversation);
     let document = Document::new(&located, &conversation, args.detail, selection);
     // The events are no longer needed, and can be as large as the text.
     let Conversation {
@@ -219,7 +251,7 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
         .collect();
     // Of several candidates, one that could not be looked for is listed as
     // its store describes it.
-    if let [Lookup::Blocked(folder)] = logs.as_mut_slice() {
+    if let [Lookup::Blocked(folder) | Lookup::OpenFileLimit(folder)] = logs.as_mut_slice() {
         return Err(Error::Unreadable(std::mem::take(folder)));
     }
     let rows: Vec<Row> = sessions
@@ -227,7 +259,7 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
         .zip(&logs)
         .map(|(session, log)| match log {
             Lookup::Found(log) => Row::found(session, log),
-            Lookup::Blocked(_) => Row::listed(session),
+            Lookup::Blocked(_) | Lookup::OpenFileLimit(_) => Row::listed(session),
             Lookup::Missing => Row::missing(session),
         })
         .collect();
@@ -253,31 +285,39 @@ fn cmd_resolve(args: &ResolveArgs, stores: &Stores) -> Outcome {
     let exit = match rows.len() {
         1 if !missing => Exit::Done,
         0 | 1 => Exit::NotFound,
-        _ => Exit::Ambiguous,
+        _ => Exit::Usage,
     };
     Ok((text, exit))
 }
 
 fn cmd_list(args: &ListArgs, stores: &Stores) -> Outcome {
-    let date = given(&args.since);
-    let since = date.and_then(time::local_midnight);
-    let (mut sessions, blocked) = stores.list(args.scope.tool, args.scope.all, since);
+    let since = args.filters.since();
+    let window = Window {
+        since,
+        older: Older::Check,
+    };
+    let Discovery {
+        mut sessions,
+        blocked,
+        failures,
+    } = stores.discover(args.scope.tool, args.scope.all, window);
+    for failure in failures {
+        error::warn(failure);
+    }
     for folder in blocked.folders() {
         error::warn(format_args!(
             "cannot read {}; the list may be incomplete",
             folder.display()
         ));
     }
-    if date.is_some() && since.is_none() {
-        return Err(Error::Since);
+    args.filters.retain_since(&mut sessions, since)?;
+    if let Some(cwd) = given(&args.filters.cwd) {
+        let cwd = cwd.to_lowercase();
+        sessions.retain(|session| session.in_cwd(&cwd) == Placed::Inside);
     }
     if let Some(query) = given(&args.query) {
         let wanted = norm(query);
         sessions.retain(|session| session.matches(&wanted, false));
-    }
-    if let Some(cwd) = given(&args.cwd) {
-        let wanted = cwd.to_lowercase();
-        sessions.retain(|session| session.in_cwd(&wanted));
     }
     sort_newest_first(&mut sessions);
     let total = sessions.len();
@@ -328,6 +368,7 @@ fn run(cli: &Cli) -> Outcome {
     match &cli.command {
         Command::Show(args) => cmd_show(args, &stores),
         Command::Resolve(args) => cmd_resolve(args, &stores),
+        Command::Search(args) => search::run(args, &stores),
         Command::List(args) => cmd_list(args, &stores),
     }
 }
