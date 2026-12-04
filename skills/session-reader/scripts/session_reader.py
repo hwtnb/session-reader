@@ -44,7 +44,7 @@ EXIT_ERROR, EXIT_AMBIGUOUS, EXIT_NOT_FOUND = 1, 2, 3
 DETAIL_LEVEL = {"messages": 0, "dialogue": 0, "tools": 1, "full": 2}
 RESULT_EXCERPT = 600
 CALL_SUMMARY = 200
-VERSION = "0.2.0"  # keep in step with Cargo.toml
+VERSION = "0.3.0"  # keep in step with Cargo.toml
 INLINE_LIMIT = 20000
 INDEX_EDGE = 40  # index entries printed from each end of a very long session
 
