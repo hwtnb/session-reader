@@ -925,6 +925,33 @@ class AntigravityTests(StoreFixture):
         self.assertEqual(code, 0, err)
         self.assertIn(AGY_NO_DB_ID, out)
 
+    def test_list_reads_annotation_title_escapes_and_whitespace(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, SESSION_READER_ANTIGRAVITY_DIR=root):
+            log = os.path.join(root, "brain", AGY_NO_DB_ID, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(log, [{"type": "USER_INPUT", "content": "hello"}])
+            folder = os.path.join(root, "annotations")
+            os.mkdir(folder)
+            annotation = os.path.join(folder, AGY_NO_DB_ID + ".pbtxt")
+            cases = [
+                (br'title:"before\777after"', "before\ufffdafter"),
+                (br'title:"before\400after"', "before\x00after"),
+                (br'title:"before\8after"', "before8after"),
+                (br'title:"before\9after"', "before9after"),
+                (b'title:"before\r\nafter"', "before\r\nafter"),
+                (b'title:"before\rafter"', "before\rafter"),
+                (b'title:\t"example"', "example"),
+                ('title:\u00a0"example"'.encode("utf-8"), "example"),
+            ]
+            cases.extend((b'title:' + bytes([control]) + b'"example"', "(untitled)") for control in range(0x1c, 0x20))
+            for record, title in cases:
+                with self.subTest(record=record):
+                    with open(annotation, "wb") as handle:
+                        handle.write(record)
+                    code, out, err = self.run_cli("list", "--tool", "antigravity", "--json")
+                    self.assertEqual((code, err), (0, ""))
+                    rows = json.loads(out)
+                    self.assertEqual([(row["id"], row["title"]) for row in rows], [(AGY_NO_DB_ID, title)])
+
     def test_long_transcript_goes_to_file_with_accurate_index(self):
         target = os.path.join(self.root, "out", "agy.md")
         code, out, _ = self.run_cli(AGY_ID, "--inline-limit", "500", "--out", target)

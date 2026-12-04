@@ -757,8 +757,9 @@ def codex_sessions(id_prefix="", include_subagents=False):
 def _pbtxt_title(path):
     """title:"..." from a protobuf text file; non-ASCII bytes are octal-escaped."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            match = re.search(r'title:\s*"((?:[^"\\]|\\.)*)"', handle.read())
+        with open(path, encoding="utf-8", errors="replace", newline="") as handle:
+            # Rust's \s excludes the four separators that Python adds to Unicode whitespace.
+            match = re.search(r'title:[^\S\x1c-\x1f]*"((?:[^"\\]|\\.)*)"', handle.read())
     except OSError:
         return ""
     if not match:
@@ -766,10 +767,12 @@ def _pbtxt_title(path):
     simple = {b"n": b"\n", b"t": b"\t", b"r": b"\r"}
 
     def unescape(found):
-        body = found.group(1)
-        return bytes([int(body, 8)]) if body[:1].isdigit() else simple.get(body, body)
+        octal, literal = found.groups()
+        if octal is not None:
+            return bytes([int(octal, 8) & 0xff])
+        return simple.get(literal, literal)
 
-    raw = re.sub(rb"\\([0-7]{1,3}|.)", unescape, match.group(1).encode("utf-8"))
+    raw = re.sub(rb"\\(?:([0-7]{1,3})|(.))", unescape, match.group(1).encode("utf-8"))
     return raw.decode("utf-8", errors="replace")
 
 
