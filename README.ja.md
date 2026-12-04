@@ -77,9 +77,10 @@ session-reader "<参照>" --turns 10- --detail messages
 
 ```bash
 session-reader list --query "<名前の一部>"
+session-reader search "<探す語句>" --cwd <プロジェクトフォルダ名> --since 2026-11-01
 ```
 
-`--detail` には `messages`（発言本文とツール呼び出し件数のみ）、`dialogue`（既定）、`tools`、`full` を指定できます。`--turns` は `N`、`A-B`、`A-`、`-B` の形式を受け付け、`--index` はファイルを書き出さずにヘッダーと全ターンの索引だけを出力します（`--index` は `--stdout` や `--out <パス>` と併用できません）。すべてのオプションは `--help` で確認できます。Python版を使う場合は、`python3 skills/session-reader/scripts/session_reader.py` に同じ引数を渡します。
+`--detail` には `messages`（発言本文とツール呼び出し件数のみ）、`dialogue`（既定）、`tools`、`full` を指定できます。`--turns` は `N`、`A-B`、`A-`、`-B` の形式を受け付け、`--index` はファイルを書き出さずにヘッダーと全ターンの索引だけを出力します（`--index` は `--stdout` や `--out <パス>` と併用できません）。`search` は発言本文を新しい順に検索（大文字・小文字と全角・半角を区別しない）し、一致したターン番号と抜粋を出力するため、続けて `--turns` で本文を読めます（`--tool`、`--cwd`、`--since`、`--limit`（既定20、`0` で全件）で絞り込めます。`--all` を付けるとCodexのサブエージェントのスレッドも対象になります）。すべてのオプションは `--help` で確認できます。Python版を使う場合は、`python3 skills/session-reader/scripts/session_reader.py` に同じ引数を渡します。
 
 ## テスト
 
@@ -102,12 +103,13 @@ Rust側の単体テストは `cargo test` です。
 出力の仕様を決めるのはRust版です。主なソースは責務ごとに次のように分かれています。
 
 ```
-src/main.rs               引数の定義と3つのコマンド
-src/session.rs            セッションの表現と一覧表示
-src/event.rs              各形式のログを統一的に表すイベント
-src/store.rs, src/store/  ストアの解決とツールごとのサブモジュール（ファイルの場所と読み方）
-src/render.rs             イベントからのMarkdown・索引生成
-src/out.rs                各ツールのファイルを上書きせずに保存する処理
+src/main.rs                 引数の定義と4つのコマンド
+src/session.rs              セッションの表現と一覧表示
+src/event.rs                各形式のログを統一的に表すイベント
+src/store.rs, src/store/    ストアの解決とツールごとのサブモジュール（ファイルの場所と読み方）
+src/search.rs, src/search/  セッション横断のメッセージ検索（候補・照合・出力・並列読取）
+src/render.rs               イベントからのMarkdown・索引生成
+src/out.rs                  各ツールのファイルを上書きせずに保存する処理
 ```
 
 ツールを追加するときは、`Store` を実装し、新しい `Tool` バリアントに対する分岐が不足しているとコンパイラが指摘する `match` を更新します。次の登録は手動で行います。
@@ -125,6 +127,7 @@ src/out.rs                各ツールのファイルを上書きせずに保存
 - UTF-8として不正なバイトを含むパスの表示（Rust版は `U+FFFD` に置き換え、Python版は `\udcff` のようなサロゲートエスケープになります）。
 - Windowsで夏時間の自動調整を無効にしている場合（Rust版はWindowsからタイムゾーン名のみを取得するため夏時間を適用して時刻表示と `--since` の絞り込みを行い、Python版はWindowsの設定に従います。Rust版でこれを避けるには、環境変数 `TZ` に固定時差（例：`PST8`）を指定します）。
 - `9999-12-30T22:00:01Z` 以降の記録時刻（秒未満は切り捨て。Rust版はそのターンに時刻を出さず、Python版の挙動はOSの `localtime` の対応範囲に依存します。Unix・macOSでは表示しますが、WindowsのCランタイムは西暦9999年を扱えません）。
+- Unicodeの正規化と大文字・小文字の畳み込み（`list --query`、名前解決、`search`）：Rust版は `unicode-normalization` と標準ライブラリ同梱のUnicodeテーブルを使い、Python版は実行環境の `unicodedata` と `str` の変換を使います。両者のUnicodeの版が違うと、版の間で追加・変更された文字で一致判定や `search` の抜粋が変わることがあります。
 
 挙動を変更するときは、先にRust版を修正し、Python版を合わせてから、[テスト](#テスト)節の一致検査を通してください。
 

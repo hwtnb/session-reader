@@ -77,9 +77,10 @@ session-reader "<reference>" --turns 10- --detail messages
 
 ```bash
 session-reader list --query "<part of the name>"
+session-reader search "<phrase>" --cwd <project folder> --since 2026-11-01
 ```
 
-`--detail` accepts `messages` (prose plus a count of tool calls), `dialogue` (default), `tools`, and `full`. `--turns` accepts `N`, `A-B`, `A-`, or `-B`, and `--index` prints the header and complete turn index without writing a file (`--index` cannot be combined with `--stdout` or `--out <path>`). `--help` lists all options. For the Python implementation, pass the same arguments to `python3 skills/session-reader/scripts/session_reader.py`.
+`--detail` accepts `messages` (prose plus a count of tool calls), `dialogue` (default), `tools`, and `full`. `--turns` accepts `N`, `A-B`, `A-`, or `-B`, and `--index` prints the header and complete turn index without writing a file (`--index` cannot be combined with `--stdout` or `--out <path>`). `search` scans user and assistant messages newest-first (case- and width-insensitive) and prints matching turn numbers and excerpts so you can follow up with `--turns`; narrow it with `--tool`, `--cwd`, `--since`, or `--limit` (default 20, `0` for all), and add `--all` to include Codex subagent threads. `--help` lists all options. For the Python implementation, pass the same arguments to `python3 skills/session-reader/scripts/session_reader.py`.
 
 ## Tests
 
@@ -102,12 +103,13 @@ The Rust unit tests run with `cargo test`.
 The Rust implementation defines the output. Its main modules are organized by responsibility:
 
 ```
-src/main.rs               arguments and the three commands
-src/session.rs            session data and listing
-src/event.rs              common events every transcript format is parsed into
-src/store.rs, src/store/  store lookup and one submodule per tool (file locations and readers)
-src/render.rs             Markdown and index rendering from events
-src/out.rs                safe transcript output that never replaces tool files
+src/main.rs                 arguments and the four commands
+src/session.rs              session data and listing
+src/event.rs                common events every transcript format is parsed into
+src/store.rs, src/store/    store lookup and one submodule per tool (file locations and readers)
+src/search.rs, src/search/  cross-session message search (candidates, matching, reporting, parallel reads)
+src/render.rs               Markdown and index rendering from events
+src/out.rs                  safe transcript output that never replaces tool files
 ```
 
 To add a tool, implement `Store` and handle the new `Tool` variant wherever the compiler reports a missing match arm. The following registrations need a manual update.
@@ -125,6 +127,7 @@ For the same input, the two implementations must agree on standard output, stand
 - Paths containing non-UTF-8 bytes: the Rust implementation replaces invalid bytes with `U+FFFD`, while the Python implementation prints surrogate escapes such as `\udcff`.
 - Windows with automatic daylight saving time disabled: the Rust implementation reads only the time zone name from Windows and still applies daylight saving time when displaying times and evaluating `--since`, whereas the Python implementation follows the Windows setting. To work around this in the Rust implementation, set `TZ` to a fixed-offset time zone (for example, `PST8`).
 - Timestamps from `9999-12-30T22:00:01Z` onward (after truncating fractional seconds): the Rust implementation omits the timestamp on that turn, while the Python implementation depends on the platform's `localtime` range (it prints the timestamp on Unix and macOS; Windows's C runtime does not support year 9999).
+- Unicode normalization and case folding (`list --query`, name lookup, and `search`): the Rust implementation uses `unicode-normalization` and its bundled standard-library Unicode tables, while the Python implementation uses the runtime's `unicodedata` and `str` case mapping. When the two Unicode versions differ, matching and `search` excerpts can disagree on characters added or changed between versions.
 
 When changing behavior, update the Rust implementation first, update the Python implementation to match, and verify with the comparison test in [Tests](#tests).
 

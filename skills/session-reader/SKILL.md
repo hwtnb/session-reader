@@ -11,8 +11,9 @@ description: >-
   "Antigravityの会話『…』の続きをやって", "what did the other agent decide in
   <id>", or any message that hands you a bare UUID, a `codex://` link, or a
   `local_…` id that refers to an agent conversation. Also use it to find a
-  session whose ID is unknown, by name, project folder, or date. Not for
-  claude.ai web chats or cloud-only sessions; those are not stored locally.
+  session whose ID is unknown, by name, project folder, date, or a phrase from
+  the conversation. Not for claude.ai web chats or cloud-only sessions; those
+  are not stored locally.
 ---
 
 # Session Reader
@@ -97,13 +98,58 @@ Three outcomes:
   ID. Otherwise show the candidates and ask. Guessing here means confidently
   working from the wrong conversation.
 
-Exit code 3 means nothing matched. Search with `list` before telling the user
-it does not exist:
+Exit code 3 means nothing matched. To find a session by name, folder, or date,
+use `list` before telling the user it does not exist:
 
 ```bash
 session-reader list --query "<part of the name>"
 session-reader list --cwd <project folder name> --since 2026-11-01 --tool codex
 ```
+
+## Searching across sessions
+
+When the user does not know the session ID or name and only remembers a phrase
+from what was discussed, use `search` (keep using `list --query` when searching
+by session name):
+
+```bash
+session-reader search "<phrase>" --cwd <project folder name> --since 2026-11-01
+session-reader search "<phrase>" --tool codex --limit 10
+```
+
+Narrow with `--cwd`, `--since`, or `--tool` whenever possible. Sessions are
+scanned newest-first and reading stops once `--limit` sessions match (default
+`20`; `0` searches all candidates). An unfiltered scan across a large local
+store can take tens of seconds.
+
+Matching rules:
+
+- Matches a contiguous phrase inside a single user or assistant message (Turn 1
+  onward).
+- Case-insensitive, fullwidth/halfwidth-insensitive (NFKC), and whitespace runs
+  collapse to a single space.
+- Tool inputs and outputs, thinking/reasoning blocks, and injected notes are
+  not searched.
+
+Output format and next steps:
+
+- Each matching session appears as a `## <title>` section with metadata
+  (`- tool:`, `- id:`, `- cwd:`, `- updated:`, plus `- source:` when multiple
+  Claude files share the same ID).
+- Up to three matching turns are shown as `- Turn N, user|assistant: <excerpt>`,
+  followed by `- K more turn(s): …` when more turns matched.
+- Follow up with `session-reader <id> --turns N` (or `--turns A-B`) to read the
+  matching turn in full.
+- Your own current session appears at the top of the results when the user's
+  request or your reply contains the phrase. Skip it and inspect the earlier
+  sessions.
+
+Exit codes for `search`:
+
+- `0`: at least one session matched.
+- `3`: no session matched (all candidate locations were searched).
+- `1`: no session matched, and some locations or logs could not be read.
+- `2`: invalid arguments or empty query.
 
 ## How much detail
 
@@ -188,6 +234,6 @@ data folder) and ask the user to allow it rather than working around it.
 - Subagent conversations are not merged in. Claude Code keeps them next to the
   main transcript (`<session>/subagents/agent-*.jsonl`); pass such a path as
   the reference to read one. Codex subagent threads are separate threads; add
-  `--all` to include them in name searches.
+  `--all` to include them in searches and lists.
 - A session still in progress is readable, but only up to what has been
   written to disk so far.
