@@ -579,9 +579,9 @@ class ClaudeTests(StoreFixture):
             self.assertEqual(code, 0, err)
             self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [CLAUDE_ID], ref)
 
-    def test_desktop_record_without_object_resolves_by_filename(self):
+    def test_desktop_record_without_cli_id_reports_no_transcript(self):
         local_id = "local_22222222-2222-4222-8222-222222222223"
-        folder = os.path.dirname(sr.claude_desktop_records()[0])
+        folder = os.path.join(self.env["SESSION_READER_CLAUDE_DESKTOP_DIR"], "claude-code-sessions", "acct", "org")
         path = os.path.join(folder, local_id + ".json")
         self.addCleanup(os.remove, path)
         error = "Claude desktop session %s (untitled) has no transcript file under %s\n" % (
@@ -1361,6 +1361,86 @@ class ReviewFindingTests(StoreFixture):
                 yield place, log
         finally:
             shutil.rmtree(place)
+
+    def test_sqlite_warnings_and_file_fallback_for_list_resolve_and_show(self):
+        with self.empty_stores() as (root, log):
+            codex = os.path.join(root, "codex")
+            rollout = os.path.join(codex, "archived_sessions", os.path.basename(log))
+            os.makedirs(os.path.dirname(rollout))
+            shutil.copyfile(log, rollout)
+            ag = os.path.join(root, "antigravity")
+            transcript = os.path.join(ag, "brain", AGY_ID, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(transcript, [{"type": "USER_INPUT", "content": "hello"}])
+            index = os.path.join(codex, "state_5.sqlite")
+            summaries = os.path.join(ag, "conversation_summaries.db")
+            for tool, sid, db_path, schema, warning in [
+                ("codex", CODEX_TWIN_A, index, None,
+                 "cannot open %s (file is not a database); falling back to file scan" % index),
+                ("codex", CODEX_TWIN_A, index, "create table threads (id text)",
+                 "Codex index query failed (threads table has no id/rollout_path); falling back to file scan"),
+                ("antigravity", AGY_ID, summaries, "create table conversation_summaries (conversation_id text)",
+                 "Antigravity summaries query failed (no such column: title)"),
+            ]:
+                if schema is None:
+                    with open(db_path, "wb") as handle:
+                        handle.write(b"invalid database")
+                else:
+                    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+                        db.execute(schema)
+                path = rollout if tool == "codex" else transcript
+                for args in [("list", "--json"), ("resolve", sid, "--json"), ("show", sid, "--stdout")]:
+                    with self.subTest(tool=tool, schema=schema, command=args[0]):
+                        code, out, err = self.run_cli(*args, "--tool", tool)
+                        self.assertEqual((code, err), (0, "session-reader: " + warning + "\n"))
+                        if args[0] == "show":
+                            self.assertIn("- source: " + path + "\n", out)
+                            self.assertIn("### User\n\nhello", out)
+                        else:
+                            result = json.loads(out)
+                            rows = result if args[0] == "list" else result["sessions"]
+                            self.assertEqual([(row["id"], row["path"]) for row in rows], [(sid, path)])
+                os.remove(db_path)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs enforced directory permissions")
+    def test_search_warning_order_across_stores_at_the_limit(self):
+        with self.empty_stores() as (root, log):
+            codex = os.path.join(root, "codex")
+            rollout = os.path.join(codex, "archived_sessions", os.path.basename(log))
+            write_jsonl(rollout, [{"type": "session_meta", "ordinal": 5, "payload": {"id": CODEX_TWIN_A,
+                        "history_base": {"thread_id": CODEX_PARENT, "end_ordinal_exclusive": 5, "end_byte_offset": 1}}}])
+            with contextlib.closing(sqlite3.connect(os.path.join(codex, "state_5.sqlite"))) as db, db:
+                db.execute("create table threads (id text)")
+            ag = os.path.join(root, "antigravity")
+            transcript = os.path.join(ag, "brain", AGY_ID, ".system_generated", "logs", "transcript_full.jsonl")
+            write_jsonl(transcript, [{"type": "USER_INPUT", "content": "needle"}])
+            with contextlib.closing(sqlite3.connect(os.path.join(ag, "conversation_summaries.db"))) as db, db:
+                db.execute("create table conversation_summaries (conversation_id text)")
+            projects = os.path.join(root, "claude", "projects")
+            winner = os.path.join(projects, "winner", CLAUDE_ID + ".jsonl")
+            write_jsonl(winner, [{"type": "user", "message": {"content": "needle"}}])
+            blocked = os.path.join(projects, "blocked")
+            os.mkdir(blocked)
+            os.utime(rollout, (1900000000, 1900000000))
+            os.utime(transcript, (1800000000, 1800000000))
+            os.chmod(blocked, 0)
+            try:
+                for stamp, hit in [(1700000000, AGY_ID), (1850000000, CLAUDE_ID)]:
+                    with self.subTest(hit=hit):
+                        os.utime(winner, (stamp, stamp))
+                        code, out, err = self.run_cli("search", "needle", "--limit", "1")
+                        warnings = [
+                            "Codex index query failed (threads table has no id/rollout_path); falling back to file scan",
+                            "earlier history is incomplete: log %s (records before 5) was not found" % CODEX_PARENT,
+                        ]
+                        if hit == AGY_ID:
+                            warnings.append("Antigravity summaries query failed (no such column: title)")
+                        warnings.append("cannot read %s; the search may be incomplete" % blocked)
+                        self.assertEqual((code, err), (0, "".join("session-reader: " + w + "\n" for w in warnings)))
+                        self.assertIn(hit, out)
+                        self.assertEqual(out.splitlines()[2], "1 session matched (2 of 3 sessions examined; "
+                                         "stopped at --limit 1; 1 could not be read; some locations could not be searched).")
+            finally:
+                os.chmod(blocked, 0o700)
 
     @unittest.skipIf(os.name == "nt", "symlinks; Windows itself collapses ..")
     def test_out_is_reported_as_the_path_that_was_written(self):
@@ -2543,11 +2623,13 @@ class SearchTests(StoreFixture):
         write_jsonl(path, [dict(r, sessionId=sid, cwd="/work/" + folder) for r in records])
         return path
 
-    def test_search_usage_and_reserved_name(self):
+    def test_search_usage(self):
         for args in [(), ("",), ("　\t",), ("two", "phrases"), ("one", "--json"), ("one", "--limit", "-1"), ("-1",), ("-1", "--")]:
             code, out, _ = self.run_cli("search", *args)
             self.assertEqual((code, out), (2, ""), args)
         self.assertEqual(self.run_cli("search", "--tool", "claude", "--", "-1")[0], 3)
+
+    def test_show_resolves_a_session_named_search(self):
         self.log("named", "aaaa0000-0000-4000-8000-000000000001", [
             {"type": "custom-title", "customTitle": "search"}, {"type": "user", "message": {"content": "hello"}}])
         self.assertIn("### User\n\nhello", self.run_cli("show", "search")[1])
@@ -2571,6 +2653,13 @@ class SearchTests(StoreFixture):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out.splitlines()[-1], "- Turn 1, user: …" + "😀" * 24 + "Straße ＬＴＯ " + "終" * 61 + "…")
         self.assertIn("- Turn 2, user: 表記 ガ end\n", self.run_cli("search", "ガ", "--cwd", "excerpt")[1])
+
+    def test_search_excerpt_uses_character_offsets_in_normalized_text(self):
+        self.log("normalized", "aaaa0000-0000-4000-8000-000000000010", [
+            {"type": "user", "message": {"content": "前" * 30 + " ｶﾞ " + "終" * 100}}])
+        code, out, err = self.run_cli("search", "ガ", "--tool", "claude", "--cwd", "normalized")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-1], "- Turn 1, user: …" + "前" * 23 + " ガ " + "終" * 70 + "…")
 
     def test_search_retains_final_matching_turns_and_caps_numbers(self):
         sid = "aaaa0000-0000-4000-8000-000000000003"

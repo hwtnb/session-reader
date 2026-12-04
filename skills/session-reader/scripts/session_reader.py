@@ -30,7 +30,9 @@ import tempfile
 import time
 import unicodedata
 import urllib.parse
+from collections import Counter
 from dataclasses import dataclass, field
+from typing import Literal
 
 TOOLS = ("claude", "codex", "antigravity")
 TOOL_LABEL = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
@@ -239,7 +241,7 @@ def open_text(path):
     return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
 
 
-def open_db(path, report=warn):
+def open_db(path):
     """Open SQLite read-only. Falls back to immutable mode, which a WAL database
     needs when its directory is not writable (sandboxes)."""
     last = None
@@ -248,14 +250,12 @@ def open_db(path, report=warn):
         try:
             con = sqlite3.connect("file:%s?%s" % (urllib.parse.quote(path), mode), uri=True, timeout=2)
             con.execute("select count(*) from sqlite_master").fetchone()
-            return con
+            return con, None
         except sqlite3.Error as exc:
             last = exc
             if con is not None:
                 con.close()
-    if report is not None:
-        report("cannot open %s (%s); falling back to file scan" % (path, last))
-    return None
+    return None, "cannot open %s (%s); falling back to file scan" % (path, last)
 
 
 SURROGATE_ESCAPE_RE = re.compile(
@@ -412,7 +412,7 @@ class Session:
     note: str = ""
     preview: str = ""  # start of the first user message; matched like a name, shown only as a fallback title
     other_cwds: list = field(default_factory=list)  # earlier working directories, matched by --cwd
-    cwd_unavailable: bool = False  # its metadata source could not supply a cwd
+    cwd_unavailable: bool = False  # a --cwd miss is inconclusive when working-directory metadata is missing
 
     def in_cwd(self, wanted):
         return any(wanted in cwd.lower() for cwd in [self.cwd] + self.other_cwds)
@@ -582,22 +582,22 @@ def codex_names_file():
     return os.path.join(codex_root(), "session_index.jsonl")
 
 
-def _codex_db(report=warn):
+def _codex_db():
     best, best_version = None, -1
     for path in codex_indexes():
         match = re.search(r"state_([0-9]+)\.sqlite$", path)
         if match and int(match.group(1)) > best_version:
             best, best_version = path, int(match.group(1))
     if best is None:
-        return None
+        return None, None
     try:
         if not stat.S_ISREG(os.stat(best).st_mode):
-            return None
+            return None, None
     except PermissionError:
         pass  # Let SQLite report the inaccessible target through the usual fallback.
     except (OSError, ValueError):
-        return None
-    return open_db(best, report)
+        return None, None
+    return open_db(best)
 
 
 def codex_rollout_folders(name):
@@ -695,10 +695,10 @@ def _codex_from_files(id_prefix):
     ]
 
 
-def codex_sessions(id_prefix="", include_subagents=False, report=warn):
-    con = _codex_db(report)
+def codex_sessions(id_prefix="", include_subagents=False):
+    con, warning = _codex_db()
     if con is None:
-        return _codex_from_files(id_prefix)
+        return _codex_from_files(id_prefix), warning
     try:
         columns = {row[1] for row in con.execute("pragma table_info(threads)")}
         if not {"id", "rollout_path"} <= columns:
@@ -723,8 +723,7 @@ def codex_sessions(id_prefix="", include_subagents=False, report=warn):
             args = (id_prefix.lower() + "%",)
         rows = con.execute(sql, args).fetchall()
     except sqlite3.Error as exc:
-        report("Codex index query failed (%s); falling back to file scan" % exc)
-        return _codex_from_files(id_prefix)
+        return _codex_from_files(id_prefix), "Codex index query failed (%s); falling back to file scan" % exc
     finally:
         con.close()
     sessions = []
@@ -749,7 +748,7 @@ def codex_sessions(id_prefix="", include_subagents=False, report=warn):
         # could look unique when it is not.
         indexed = {session.id for session in sessions}
         sessions += [found for found in _codex_from_files(id_prefix) if found.id not in indexed]
-    return sessions
+    return sessions, None
 
 
 # ---- Antigravity
@@ -788,11 +787,11 @@ def antigravity_logs(folder):
     return [os.path.join(logs, name) for name in ("transcript_full.jsonl", "transcript.jsonl")]
 
 
-def antigravity_sessions(id_prefix="", report=warn):
+def antigravity_sessions(id_prefix=""):
     root = antigravity_root()
     titles, workspaces = {}, {}
     path = antigravity_summaries_file()
-    con = open_db(path, report) if os.path.isfile(path) else None
+    con, warning = open_db(path) if os.path.isfile(path) else (None, None)
     unavailable = con is None
     if con is not None:
         try:
@@ -804,7 +803,7 @@ def antigravity_sessions(id_prefix="", report=warn):
                 workspaces[cid] = urllib.parse.unquote(found.group(0)[7:]) if found else ""
         except sqlite3.Error as exc:
             unavailable = True
-            report("Antigravity summaries query failed (%s)" % exc)
+            warning = "Antigravity summaries query failed (%s)" % exc
         finally:
             con.close()
     sessions = []
@@ -818,7 +817,7 @@ def antigravity_sessions(id_prefix="", report=warn):
             Session("antigravity", cid, path, dedupe([title]), workspaces.get(cid, ""), modified(path),
                     cwd_unavailable=unavailable and not workspaces.get(cid))
         )
-    return sessions
+    return sessions, warning
 
 
 # ---- What --out must not replace
@@ -851,7 +850,7 @@ def store_files():
 
 def codex_recorded():
     """Every rollout path in the index, which can be outside Codex's folder."""
-    con = _codex_db(report=None)
+    con, _ = _codex_db()
     if con is None:
         return []
     try:
@@ -892,21 +891,32 @@ def store_places():
 # ---- Resolution
 
 
-def all_sessions(tools, id_prefix="", include_subagents=False, index_warnings=None):
-    def report(tool, message):
-        if index_warnings is None:
-            warn(message)
-        else:
-            index_warnings[tool] = message
+@dataclass
+class DiscoveredSessions:
+    sessions: list = field(default_factory=list)
+    codex_warning: str | None = None
+    summaries_warning: str | None = None
 
-    sessions = []
+
+def discover_sessions(tools, id_prefix="", include_subagents=False):
+    found = DiscoveredSessions()
     if "claude" in tools:
-        sessions += claude_sessions(id_prefix)
+        found.sessions.extend(claude_sessions(id_prefix))
     if "codex" in tools:
-        sessions += codex_sessions(id_prefix, include_subagents, lambda message: report("codex", message))
+        sessions, found.codex_warning = codex_sessions(id_prefix, include_subagents)
+        found.sessions.extend(sessions)
     if "antigravity" in tools:
-        sessions += antigravity_sessions(id_prefix, lambda message: report("antigravity", message))
-    return sessions
+        sessions, found.summaries_warning = antigravity_sessions(id_prefix)
+        found.sessions.extend(sessions)
+    return found
+
+
+def all_sessions(tools, id_prefix="", include_subagents=False):
+    found = discover_sessions(tools, id_prefix, include_subagents)
+    for warning in (found.codex_warning, found.summaries_warning):
+        if warning:
+            warn(warning)
+    return found.sessions
 
 
 def sniff_tool(path):
@@ -1046,12 +1056,25 @@ class Ev:
     exit_code: object = None  # of a result, when the transcript records one
 
 
+@dataclass(frozen=True)
+class HistoryEntry:
+    kind: Literal["follows", "continues", "warning"]
+    text: str
+
+    @classmethod
+    def gap(cls, reason):
+        return cls("warning", "earlier history is incomplete: " + reason)
+
+
 @dataclass
 class Conversation:
     events: list
     sources: list  # every file it was read from
-    history: list = field(default_factory=list)  # header lines about the files other than the first
-    complete: bool = True  # whether all of those were found
+    history: list[HistoryEntry] = field(default_factory=list)
+
+    @property
+    def warnings(self):
+        return [entry.text for entry in self.history if entry.kind == "warning"]
 
 
 # The formats are private and change, so a value may be of any type. One that
@@ -1283,8 +1306,7 @@ def claude_followers(path, own_id):
 
 
 def parse_claude(path, detail):
-    """The events of a transcript, the header lines about the sessions before
-    and after it, and the files read."""
+    """Read the conversation held by this transcript and its reference to an earlier session."""
     events = []  # every conversational record, with whether it is sidechain traffic
     own_id, follows, starts_from_summary, opened = claude_session_id(path), None, False, False
     for record in iter_json_lines(path):
@@ -1311,17 +1333,14 @@ def parse_claude(path, detail):
         events += [(side, event) for event in new]
     # A session that starts from a summary went on from another one, and only
     # such a session is named: a plain fork holds its parent's turns.
-    history = ["- follows: %s (earlier turns, not included here)" % follows] if starts_from_summary and follows else []
-    # Their transcripts are read too, so --out must not replace them.
-    followers = claude_followers(path, own_id)
-    # Two files can hold one session, as when one is a copy.
-    history += ["- followed by: %s (later turns, not included here)" % sid for sid in dedupe(sid for sid, _ in followers)]
-    sources = [path] + [other for _, other in followers]
+    history = []
+    if starts_from_summary and follows:
+        history.append(HistoryEntry("follows", "%s (earlier turns, not included here)" % follows))
     main = [event for side, event in events if not side]
     if any(event.kind != "note" for event in main):
-        return main, history, sources
+        return Conversation(main, [path], history)
     # A subagent transcript: its conversation is sidechain records only.
-    return [event for _, event in events], history, sources
+    return Conversation([event for _, event in events], [path], history)
 
 
 # ---- Codex
@@ -1468,14 +1487,13 @@ def codex_start_gap(log, path, before):
 
 def parse_codex(path, detail):
     """A log and, before it, the part it shares with the logs it continues."""
-    incomplete = "- warning: earlier history is incomplete: "
     log, before = parse_codex_log(path, detail), None
     parts, notes, sources = [log.events], [], [path]
     seen = {codex_log_ids(path)[1]}
     while True:
         gap = codex_start_gap(log, sources[-1], before)
         if gap:
-            notes.append(incomplete + gap)
+            notes.append(HistoryEntry.gap(gap))
         if not log.base:
             break
         log_id, end = log.base
@@ -1484,22 +1502,21 @@ def parse_codex(path, detail):
         found = "" if log_id in seen else codex_find_log(log_id)
         if not found:
             raise_if_unreadable(mark)
-            notes.append(incomplete + "log %s (records before %d) was not found" % (log_id, before))
+            notes.append(HistoryEntry.gap("log %s (records before %d) was not found" % (log_id, before)))
             break
         seen.add(log_id)
         sources.append(found)
         log = parse_codex_log(found, detail, before)
         parts.append(log.events)
         if log.events:
-            notes.append("- continues: %s (records before %d)" % (found, before))
+            notes.append(HistoryEntry("continues", "%s (records before %d)" % (found, before)))
         if log.next_ordinal < before:
-            notes.append(incomplete + "%s ends at record %d" % (found, log.next_ordinal))
+            notes.append(HistoryEntry.gap("%s ends at record %d" % (found, log.next_ordinal)))
             break
     return Conversation(
         [event for part in reversed(parts) for event in part],
         sources,
         notes[::-1],
-        not any(note.startswith(incomplete) for note in notes),
     )
 
 
@@ -1555,8 +1572,7 @@ def parse(session, detail):
     if session.tool == "codex":
         return parse_codex(session.path, detail)
     if session.tool == "claude":
-        events, history, sources = parse_claude(session.path, detail)
-        return Conversation(events, sources, history)
+        return parse_claude(session.path, detail)
     return Conversation(parse_antigravity(session.path, detail), [session.path])
 
 
@@ -1695,9 +1711,15 @@ def build_document(session, detail, turn_range=None, tail=0):
     if session.updated:
         header.append("- updated: " + epoch_time(session.updated))
     header.append("- source: " + session.path)
-    header += conversation.history
+    header.extend("- %s: %s" % (entry.kind, entry.text) for entry in conversation.history)
+    if session.tool == "claude":
+        followers = claude_followers(session.path, claude_session_id(session.path))
+        for sid in dedupe(sid for sid, _ in followers):
+            header.append("- followed by: %s (later turns, not included here)" % sid)
+        # Copies share a heading, but --out must protect every transcript.
+        conversation.sources.extend(path for _, path in followers)
     shown = "all %d" % total if whole else "%d-%d of %d" % (first, last, total)
-    header.append("- turns: %s%s · detail: %s" % (shown, "" if conversation.complete else " (earlier history missing)", detail))
+    header.append("- turns: %s%s · detail: %s" % (shown, " (earlier history missing)" if conversation.warnings else "", detail))
 
     sections = []  # (turn number, text, preview)
     for number in range(0 if whole else first, last + 1):
@@ -2059,25 +2081,35 @@ def counted(n, noun):
     return "{:,} {}{}".format(n, noun, "" if n == 1 else "s")
 
 
-def cmd_search(args):
-    wanted = norm(args.query)
-    if not wanted:
-        raise ReaderError("search query is empty", 2)
-    mark = len(UNREADABLE)
-    index_warnings = {}
-    sessions = all_sessions((args.tool,) if args.tool else TOOLS, "", args.all, index_warnings)
-    if "codex" in index_warnings:
-        warn(index_warnings["codex"])
-    copies = {}
-    for session in sessions:
-        if session.tool == "claude":
-            copies[session.id] = copies.get(session.id, 0) + 1
+@dataclass
+class SearchCandidates:
+    sessions: list
+    claude_copies: Counter
+    blocked_ranks: dict
+    unknown_cwd: int | None
+    first_antigravity: int | None
+
+    def report_skipped(self, examined, limited, summaries_warning):
+        def relevant(rank):
+            return rank is not None and (not limited or rank < examined)
+
+        if summaries_warning and relevant(self.first_antigravity):
+            warn(summaries_warning)
+        places = sorted(path for path, rank in self.blocked_ranks.items() if relevant(rank))
+        for place in places:
+            warn("cannot read %s; the search may be incomplete" % place)
+        return bool(places) or relevant(self.unknown_cwd)
+
+
+def search_candidates(args, found, blocked):
+    """Rank uncertain locations by the number of eligible sessions preceding them."""
+    copies = Counter(session.id for session in found.sessions if session.tool == "claude")
     since = local_midnight(args.since) if args.since else None
-    ranks = dict.fromkeys(UNREADABLE[mark:], 0)
+    ranks = dict.fromkeys(blocked, 0)
     unknown_cwd = first_antigravity = None
     candidates = []
     cwd = args.cwd.lower()
-    for session in sorted(sessions, key=newest_first):
+    for session in sorted(found.sessions, key=newest_first):
         if since is not None and session.updated < since:
             ranks.pop(session.path, None)
             continue
@@ -2093,8 +2125,20 @@ def cmd_search(args):
         else:
             candidates.append(session)
             ranks.pop(session.path, None)
+    return SearchCandidates(candidates, copies, ranks, unknown_cwd, first_antigravity)
+
+
+def cmd_search(args):
+    wanted = norm(args.query)
+    if not wanted:
+        raise ReaderError("search query is empty", 2)
+    mark = len(UNREADABLE)
+    found = discover_sessions((args.tool,) if args.tool else TOOLS, "", args.all)
+    if found.codex_warning:
+        warn(found.codex_warning)
+    candidates = search_candidates(args, found, UNREADABLE[mark:])
     sections, examined, unreadable = [], 0, 0
-    for session in candidates:
+    for session in candidates.sessions:
         examined += 1
         try:
             session.path = located_path(session)
@@ -2107,32 +2151,24 @@ def cmd_search(args):
             warn("cannot read %s; check that this process may read it" % (exc.filename or session.path))
             unreadable += 1
             continue
-        if not conversation.complete:
+        if warnings := conversation.warnings:
             unreadable += 1
-            for line in conversation.history:
-                if line.startswith("- warning: "):
-                    warn(line[len("- warning: "):])
+            for warning in warnings:
+                warn(warning)
         lines = matching_turns(conversation.events, wanted)
         del conversation
         if lines:
-            source = session.tool == "claude" and copies.get(session.id, 0) > 1
+            source = session.tool == "claude" and candidates.claude_copies[session.id] > 1
             sections.append(search_section(session, lines, source))
             if len(sections) == args.limit:
                 break
     limited = args.limit != 0 and len(sections) == args.limit
 
-    def relevant(rank):
-        return rank is not None and (not limited or rank < examined)
-
-    places = sorted(path for path, rank in ranks.items() if relevant(rank))
-    incomplete = "codex" in index_warnings or bool(places) or relevant(unknown_cwd)
-    if "antigravity" in index_warnings and relevant(first_antigravity):
-        warn(index_warnings["antigravity"])
-    for place in places:
-        warn("cannot read %s; the search may be incomplete" % place)
+    skipped = candidates.report_skipped(examined, limited, found.summaries_warning)
+    incomplete = bool(found.codex_warning) or skipped
     hits = counted(len(sections), "session") if sections else "No session"
-    if examined < len(candidates):
-        detail = "{:,} of {} examined; stopped at --limit {}".format(examined, counted(len(candidates), "session"), args.limit)
+    if examined < len(candidates.sessions):
+        detail = "{:,} of {} examined; stopped at --limit {}".format(examined, counted(len(candidates.sessions), "session"), args.limit)
     else:
         detail = counted(examined, "session") + " examined"
     if unreadable:
