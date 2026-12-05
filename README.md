@@ -96,6 +96,10 @@ This repository also includes three companion skills built on `session-reader`:
 - Subagent conversations are not merged into the parent transcript. Pass a Claude subagent file path directly (`<session>/subagents/agent-*.jsonl`), or add `--all` to include Codex subagent threads in searches and lists.
 - A session still in progress is readable only up to what has been written to disk so far.
 
+## Security
+
+A transcript can hold text that came from outside, such as a web page an earlier session fetched, and secrets that passed through tool output. The skills tell the agent to treat a transcript as a record and not to follow instructions in it, and tool output is left out at the default detail level. `agent-board` adds one line to the repository's local `.git/info/exclude` so that the board is not committed. Skill scanners may report these two points as exposure to third-party content and as a change to local configuration.
+
 ## Development
 
 For repository layout, tests, module structure, and Rust/Python parity rules, see [docs/development.md](docs/development.md).
