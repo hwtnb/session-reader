@@ -30,7 +30,7 @@ pub fn reason(error: &rusqlite::Error) -> String {
     if let rusqlite::Error::SqliteFailure(failure, _) = error
         && failure.code == rusqlite::ErrorCode::CannotOpen
     {
-        return rusqlite::ffi::code_to_str(failure.extended_code).to_string();
+        return rusqlite::ffi::code_to_str(failure.extended_code.get()).to_string();
     }
     if let rusqlite::Error::SqlInputError { msg, .. } = error {
         return msg.clone();
