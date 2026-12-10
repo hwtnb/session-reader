@@ -94,6 +94,8 @@ Passing a bare reference with no subcommand is treated as `show <REF>`, except f
 
 Turn numbers start at `1` and are identical across all `--detail` levels. Entries before the first user message (Turn `0`) are printed only when neither `--turns` nor `--tail` is given.
 
+A range that reaches past the last turn shows the turns that exist. A range that covers no turn at all (`--turns 999` in a session of 121 turns, `--turns 0`, or `--turns 5-3`) is an error: nothing is printed or written, standard error says `--turns 999 selects no turn (the session has 121 turns)`, and the exit code is `1`.
+
 ## `search` matching and output
 
 | Aspect | Specification |
@@ -109,6 +111,6 @@ Turn numbers start at `1` and are identical across all `--detail` levels. Entrie
 | Code | Meaning |
 |---|---|
 | `0` | Success (`show` or `list` succeeded; `resolve` matched one session with an existing transcript file; `search` matched at least one session) |
-| `1` | Runtime or I/O error (unreadable or damaged file, invalid `--turns` or `--since`, write failure, or `search` found no match while some locations or logs could not be read) |
+| `1` | Runtime or I/O error (unreadable or damaged file, invalid `--turns` or `--since`, `--turns` that covers no turn, write failure, or `search` found no match while some locations or logs could not be read) |
 | `2` | Invalid arguments, `--index` combined with `--stdout` or `--out`, empty `search` query, or an ambiguous reference matching multiple sessions (`show` / `resolve`) |
 | `3` | No match (`show` or `resolve` matched no session or the sole matched session's transcript file is missing; `search` scanned all candidates with no match) |

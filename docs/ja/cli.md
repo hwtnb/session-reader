@@ -94,6 +94,8 @@ python3 skills/session-reader/scripts/session_reader.py <COMMAND> [OPTIONS]
 
 ターン番号は `1` から始まり、すべての `--detail` 段階で同じ番号になります。最初のユーザー発言より前の要素（ターン `0`）は、`--turns` と `--tail` のどちらも指定しない場合だけ出力されます。
 
+範囲が最後のターンを越える場合は、存在するターンだけを出力します。1つのターンも含まない範囲（121ターンのセッションでの `--turns 999`、`--turns 0`、`--turns 5-3`）はエラーです。何も出力せず、ファイルも書かず、標準エラーに `--turns 999 selects no turn (the session has 121 turns)` と出力して、終了コード `1` で終了します。
+
 ## `search` の一致規則と出力
 
 | 項目 | 仕様 |
@@ -109,6 +111,6 @@ python3 skills/session-reader/scripts/session_reader.py <COMMAND> [OPTIONS]
 | コード | 意味 |
 |---|---|
 | `0` | 正常終了（`show`・`list` の成功、`resolve` がログ実在の1件に確定、`search` で1件以上一致） |
-| `1` | 実行時・I/Oエラー（読めないまたは壊れたファイル、不正な `--turns` や `--since`、書き込み失敗、`search` で一致がなく読めない場所やログがあった場合） |
+| `1` | 実行時・I/Oエラー（読めないまたは壊れたファイル、不正な `--turns` や `--since`、1つのターンも含まない `--turns`、書き込み失敗、`search` で一致がなく読めない場所やログがあった場合） |
 | `2` | 引数の誤り、`--index` と `--stdout` / `--out` の併用、空の `search` クエリ、複数のセッションに一致する曖昧な参照（`show` / `resolve`） |
 | `3` | 一致なし（`show`・`resolve` で一致するセッションがない、または唯一の候補のログファイルが欠損している、`search` で全候補を走査して一致なし） |
