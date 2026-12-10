@@ -72,7 +72,10 @@ Include these five parts—and keep each one brief:
 
 1. **Session pointer**: the session reference and turn range to read with
    `session-reader` (noting that the `session-reader` skill's bundled Python
-   script works if the command is not on `PATH`).
+   script works if the command is not on `PATH`). When the user named the
+   receiving tool, start the prompt with that tool's way of calling the skill,
+   so that the user does not have to add it: `/session-reader` for Claude Code
+   and Antigravity, `$session-reader` for Codex.
 2. **Task and goal (1–3 sentences)**: what the receiving agent should produce
    or change.
 3. **Write boundaries and constraints**: which files or directories it may

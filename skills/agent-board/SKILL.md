@@ -135,11 +135,14 @@ After finishing (or reaching a handoff point):
    the path relative to the repository root (`.agent-board.md`) when the
    receiver works in the same working tree, a path under `~/` when the board is
    elsewhere in the home directory, and an absolute path only when neither
-   fits. For a handoff that involves editing, add a line asking the receiver to
-   check the premises first (for example: "Check the premises against the
-   workspace first; proceed if they hold, or stop without editing and report
-   any mismatch or concern."). If the next step is a read-only review, keep the
-   cue neutral and do not call it an "independent" review.
+   fits. Start the cue with the receiver's way of calling this skill:
+   `/agent-board` for Claude Code and Antigravity, `$agent-board` for Codex.
+   The role table says which tool each role runs on. For a handoff that involves
+   editing, add a line asking the receiver to check the premises first (for
+   example: "Check the premises against the workspace first; proceed if they
+   hold, or stop without editing and report any mismatch or concern."). If the
+   next step is a read-only review, keep the cue neutral and do not call it an
+   "independent" review.
 
 ## Board template
 
