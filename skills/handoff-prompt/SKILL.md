@@ -42,7 +42,10 @@ review (the receiver will see the earlier reasoning in the transcript).
   or title), use that reference.
 - If the user is handing off the **current session**:
   - Embed your own session or conversation ID directly if your runtime provides
-    it in your context.
+    it, in your context or in the environment: Codex sets `CODEX_THREAD_ID`,
+    and Claude Code sets `CLAUDE_CODE_SESSION_ID` in the environments where it
+    is available (check with `printenv CODEX_THREAD_ID` or
+    `printenv CLAUDE_CODE_SESSION_ID`).
   - Otherwise, **do not silently guess** by picking the newest session in the
     folder—parallel sessions in the same workspace make that error-prone. Put a
     clear placeholder such as `<this session ID>` in the prompt, and optionally

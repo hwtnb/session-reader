@@ -53,10 +53,11 @@ session-reader list --cwd <current project folder> --limit 5
 Pass `--tool claude|codex|antigravity` when the user named the tool. Exclude
 your own current session from the candidates—if your runtime does not tell you
 your own session ID, treat the newest session from your own tool as likely
-being yourself rather than picking it silently. If one remaining session
-unambiguously fits, read it; if more than one could match (for example,
-parallel sessions in the same folder), show the candidates and ask rather than
-guessing.
+being yourself rather than picking it silently. Your own session ID may be in
+the environment (`CODEX_THREAD_ID` for Codex, `CLAUDE_CODE_SESSION_ID` for
+Claude Code where it is available). If one remaining session unambiguously
+fits, read it; if more than one could match (for example, parallel sessions in
+the same folder), show the candidates and ask rather than guessing.
 
 ## 2. Read only what you need
 

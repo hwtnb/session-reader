@@ -131,7 +131,11 @@ After finishing (or reaching a handoff point):
    `--tool` for your own tool) in your reply so the user can confirm the ID.
 4. Optionally give the user a short 1–2 line cue they can paste into the next
    agent (one unwrapped line per paragraph or bullet, pointing to the board
-   path). For a handoff that involves editing, add a line asking the receiver to
+   path). Write the board path in the shortest form that the receiver can open:
+   the path relative to the repository root (`.agent-board.md`) when the
+   receiver works in the same working tree, a path under `~/` when the board is
+   elsewhere in the home directory, and an absolute path only when neither
+   fits. For a handoff that involves editing, add a line asking the receiver to
    check the premises first (for example: "Check the premises against the
    workspace first; proceed if they hold, or stop without editing and report
    any mismatch or concern."). If the next step is a read-only review, keep the
