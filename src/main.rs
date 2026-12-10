@@ -200,7 +200,13 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
     let tool = located.session.tool();
     let mut conversation = stores.read(tool, &located.log, args.detail)?;
     stores.link_followers(tool, &located.log, &mut conversation);
-    let document = Document::new(&located, &conversation, args.detail, selection);
+    let document =
+        Document::new(&located, &conversation, args.detail, selection).map_err(|total| {
+            Error::NoTurn {
+                turns: args.turns.clone().unwrap_or_default(),
+                total,
+            }
+        })?;
     // The events are no longer needed, and can be as large as the text.
     let Conversation {
         sources, entries, ..

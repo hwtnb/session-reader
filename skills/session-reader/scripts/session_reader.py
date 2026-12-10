@@ -1688,7 +1688,7 @@ def turn_range_text(turns):
     return "%s%s%s" % ("" if first is None else first, "-" if is_range else "", "" if last is None else last)
 
 
-def build_document(session, detail, turn_range=None, tail=0):
+def build_document(session, detail, turn_range=None, tail=0, turns_typed=""):
     conversation = parse(session, detail)
     events = conversation.events
     results = {e.call_id: e for e in events if e.kind == "result" and e.call_id}
@@ -1700,6 +1700,9 @@ def build_document(session, detail, turn_range=None, tail=0):
         start, end, is_range = turn_range
         start = 1 if start is None else start
         first, last = max(start, 1), min(total if end is None and is_range else start if end is None else end, total)
+        if first > last:
+            raise ReaderError("--turns %s selects no turn (the session has %d turn%s)" % (
+                turns_typed, total, "" if total == 1 else "s"))
     elif tail:
         first = max(1, total - tail + 1)
     whole = not turn_range and not tail
@@ -1913,7 +1916,7 @@ def check_out(out, place, sources):
 def cmd_show(args):
     turns = parse_turn_range(args.turns) if args.turns else None
     session = resolve_one(args.ref, args.tool, args.all)
-    header, sections, sources = build_document(session, args.detail, turns, args.tail)
+    header, sections, sources = build_document(session, args.detail, turns, args.tail, args.turns)
     document, index = assemble(header, sections)
     if args.index:
         print(header)

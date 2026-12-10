@@ -858,7 +858,7 @@ class MessageAndIndexTests(StoreFixture):
     def test_index_matches_selected_transcript_without_writing_it(self):
         folder = os.path.join(self.env["TMPDIR"], "session-reader")
         for detail, selection in (
-            ("messages", ("--tail", "2")), ("messages", ("--turns", "2-3")), ("messages", ("--turns", "99")),
+            ("messages", ("--tail", "2")), ("messages", ("--turns", "2-3")),
             ("tools", ("--turns", "1-2")), ("full", ("--turns", "1-2")),
         ):
             args = (AGY_ID, "--detail", detail, *selection)
@@ -2423,9 +2423,45 @@ class ValueTests(StoreFixture):
         self.assertEqual(len(names), 1)
         self.assertIn("-turns1-2-", names.pop())
         for digits in ("9" * 30, "9" * 5000):  # Python's int refuses to read more than 4,300
-            code, out, err = self.run_cli(CLAUDE_ID, "--turns", digits + "-", "--inline-limit", "0")
+            code, out, err = self.run_cli(CLAUDE_ID, "--turns", "-" + digits, "--inline-limit", "0")
             self.assertEqual(code, 0, err)
-            self.assertIn("-turns%d--" % (2**64 - 1), out)
+            self.assertIn("-turns-%d-" % (2**64 - 1), out)
+            self.assertEqual(self.run_cli(CLAUDE_ID, "--turns", digits + "-"), (
+                sr.EXIT_ERROR, "", "--turns %s- selects no turn (the session has 2 turns)\n" % digits))
+
+    def test_turns_that_select_no_turn_are_an_error(self):
+        target = os.path.join(self.root, "none.md")
+        folder = os.path.join(self.env["TMPDIR"], "session-reader")
+        saved = os.listdir(folder) if os.path.isdir(folder) else None
+        for spelling in ("999", "0", "5-3", "03-"):
+            for extra in ((), ("--index",), ("--stdout",), ("--inline-limit", "0"), ("--out", target)):
+                with self.subTest(spelling=spelling, extra=extra):
+                    self.assertEqual(
+                        self.run_cli(CLAUDE_ID, "--turns", spelling, *extra),
+                        (sr.EXIT_ERROR, "", "--turns %s selects no turn (the session has 2 turns)\n" % spelling))
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else None, saved)
+        subagent = os.path.join(self.env["CLAUDE_CONFIG_DIR"], "projects", "-work-alpha", CLAUDE_ID, "subagents", "agent-abc.jsonl")
+        self.assertEqual(self.run_cli(subagent, "--turns", "2"),
+                         (sr.EXIT_ERROR, "", "--turns 2 selects no turn (the session has 1 turn)\n"))
+        # --turns counts before --tail, and a reference that matches nothing comes first.
+        code, out, err = self.run_cli(CLAUDE_ID, "--turns", "3", "--tail", "1")
+        self.assertEqual((code, out), (sr.EXIT_ERROR, ""))
+        self.assertIn("selects no turn", err)
+        code, out, err = self.run_cli("nothing is called this", "--turns", "999")
+        self.assertEqual((code, out), (sr.EXIT_NOT_FOUND, ""))
+
+    def test_turns_partly_outside_the_session_show_the_rest(self):
+        for spelling, shown in (("2-999", "2-2"), ("0-1", "1-1"), ("-999", "1-2"), ("2-", "2-2")):
+            for extra in (("--stdout",), ("--index",)):
+                with self.subTest(spelling=spelling, extra=extra):
+                    code, out, err = self.run_cli(CLAUDE_ID, "--turns", spelling, *extra)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn("- turns: %s of 2 · detail: dialogue" % shown, out)
+        code, out, err = self.run_cli(CLAUDE_ID, "--tail", "999", "--stdout")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("- turns: 1-2 of 2 · detail: dialogue", out)
+        self.assertIn("## Turn 2", out)
 
     def test_only_ascii_digits_are_numbers(self):
         for spelling in ("２", "-２", "1-２", "١"):
@@ -3021,6 +3057,7 @@ class ParityTests(StoreFixture):
 
     def test_slices(self):
         for extra in (["--turns", "2"], ["--turns", "2-3"], ["--turns", "-2"], ["--turns", "7-"], ["--turns", "99"],
+                      ["--turns", "0"], ["--turns", "5-3"], ["--turns", "2-99"],
                       ["--tail", "1"], ["--tail", "50"], ["--turns", "x"]):
             for ref in (AGY_ID, CLAUDE_MIX_ID, CODEX_MIX_ID):
                 self.same(ref, "--stdout", *extra)

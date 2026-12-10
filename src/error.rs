@@ -57,6 +57,11 @@ pub enum Error {
     OpenFileLimit(PathBuf),
     Damaged(PathBuf),
     Turns(String),
+    /// A `--turns`, as it was typed, that covers none of the session's turns.
+    NoTurn {
+        turns: String,
+        total: usize,
+    },
     Since,
     OutIsSource(PathBuf),
     OutInStores(PathBuf),
@@ -81,6 +86,7 @@ impl Error {
             | Error::Unreadable(_)
             | Error::Damaged(_)
             | Error::Turns(_)
+            | Error::NoTurn { .. }
             | Error::Since
             | Error::OutIsSource(_)
             | Error::OutInStores(_)
@@ -142,6 +148,11 @@ impl fmt::Display for Error {
             Error::Turns(spec) => {
                 write!(out, "--turns expects N, A-B, A- or -B (got \"{spec}\")")
             }
+            Error::NoTurn { turns, total } => write!(
+                out,
+                "--turns {turns} selects no turn (the session has {total} turn{})",
+                if *total == 1 { "" } else { "s" }
+            ),
             Error::Since => out.write_str("--since expects YYYY-MM-DD"),
             Error::OutIsSource(source) => write!(
                 out,

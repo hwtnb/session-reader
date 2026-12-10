@@ -392,16 +392,21 @@ pub struct Document {
 }
 
 impl Document {
+    /// Fails with the number of turns in the session when `--turns` covers
+    /// none of them.
     pub fn new(
         located: &Located,
         conversation: &Conversation,
         detail: Detail,
         selection: Selection,
-    ) -> Self {
+    ) -> Result<Self, usize> {
         let turns = split_turns(&conversation.entries);
-        let results = Results::of(&conversation.entries);
         let total = turns.len() - 1;
         let (first, last) = selection.within(total);
+        if matches!(selection, Selection::Turns(_)) && first > last {
+            return Err(total);
+        }
+        let results = Results::of(&conversation.entries);
         // Everything includes what came before the first user message.
         let (start, shown) = match selection {
             Selection::All => (0, format!("all {total}")),
@@ -442,10 +447,10 @@ impl Document {
                 stamp,
             });
         }
-        Self {
+        Ok(Self {
             header: header(located, conversation, &shown, detail),
             sections,
-        }
+        })
     }
 
     pub fn header(&self) -> &str {

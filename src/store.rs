@@ -646,7 +646,8 @@ mod tests {
         let conversation = stores
             .read(located.session.tool(), &located.log, Detail::Dialogue)
             .unwrap();
-        let document = Document::new(&located, &conversation, Detail::Dialogue, Selection::All);
+        let document =
+            Document::new(&located, &conversation, Detail::Dialogue, Selection::All).unwrap();
         assert!(document.text().contains("### User\n\nhello there"));
         assert!(
             document
