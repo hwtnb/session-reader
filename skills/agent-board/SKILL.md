@@ -118,12 +118,17 @@ After finishing (or reaching a handoff point):
    - Your session reference with explicit `--turns A-B` (avoid `--tail N` for
      an ongoing session because it shifts as conversation continues),
    - Concrete next action or blocker.
-3. **If your runtime does not expose your own session ID**, do not silently
-   guess by grabbing the newest session in the folder—parallel sessions make
-   that error-prone. Write `<session ID>` on the board, and optionally show
-   candidates from `session-reader list --cwd <project folder> --limit 5`
-   (filtered by `--tool` for your own tool) in your reply so the user can
-   confirm the ID.
+3. Take your own session ID from the runtime when it provides one: Codex sets
+   `CODEX_THREAD_ID`, and Claude Code sets `CLAUDE_CODE_SESSION_ID` in the
+   environments where it is available (check with `printenv CODEX_THREAD_ID`
+   or `printenv CLAUDE_CODE_SESSION_ID`).
+   `session-reader "<your ID>" --index --tail 1` then shows the number of
+   your current turn. **If your runtime does not expose your own session ID**,
+   do not silently guess by grabbing the newest session in the folder—parallel
+   sessions make that error-prone. Write `<session ID>` on the board, and
+   optionally show candidates from
+   `session-reader list --cwd <project folder> --limit 5` (filtered by
+   `--tool` for your own tool) in your reply so the user can confirm the ID.
 4. Optionally give the user a short 1–2 line cue they can paste into the next
    agent (one unwrapped line per paragraph or bullet, pointing to the board
    path). For a handoff that involves editing, add a line asking the receiver to

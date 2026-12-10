@@ -49,6 +49,10 @@ the `zstd` command):
 python3 <this skill's directory>/scripts/session_reader.py "<reference>"
 ```
 
+Check once which of the two you have (`command -v session-reader`), then use
+that form for the rest of the session. There is no need to test again in every
+command.
+
 The reference can be:
 
 | Form | Example |
@@ -153,6 +157,20 @@ Exit codes for `search`:
 
 ## How much detail
 
+| You need | Add |
+|---|---|
+| What was said, without individual tool calls | `--detail messages` |
+| What was said, plus one line per tool call (the default) | `--detail dialogue` |
+| The first 600 characters of each tool output as well | `--detail tools` |
+| Everything, including full outputs and thinking | `--detail full` |
+| Only some turns | `--turns N`, `A-B`, `A-`, `-B`, or `--tail N` |
+| The list of turns, without the transcript | `--index` |
+| The transcript on standard output, however long | `--stdout` |
+| The transcript in a file you choose | `--out <path>` |
+
+Choose the detail level with `--detail` instead of filtering the output with
+`grep`.
+
 The default, `--detail dialogue`, shows what the user and the agent said plus
 one line per tool call (`- → Bash: cargo test  (output 3,812 chars, not shown)`;
 where the transcript records a failing exit code it reads `(exit 1, output …)`).
@@ -176,6 +194,11 @@ session-reader "<reference>" --turns -5                     # turns 1 through 5
 session-reader "<reference>" --turns 12-14 --detail tools   # + first 600 chars of each tool output
 session-reader "<reference>" --turns 13 --detail full       # complete outputs, thinking, injected context
 ```
+
+If `--turns` covers no turn, nothing is printed and the command fails (exit
+code 1) with `--turns 999 selects no turn (the session has 121 turns)`. The
+turn number is wrong, or the session is still running and that turn is not on
+disk yet.
 
 `--tail N` reads the last N turns, which is usually where a handover starts.
 
