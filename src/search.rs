@@ -119,7 +119,7 @@ fn scan_all<'a>(
 /// matches, the window grows one by one with the candidates examined; without
 /// a limit, the scan reads every candidate anyway.
 fn read_ahead(workers: usize, limit: usize, examined: usize, matched: usize) -> usize {
-    let (base, widest) = (workers * 4, workers * 16);
+    let (base, widest) = (workers * 4, workers * 64);
     if limit == 0 {
         widest
     } else if matched > 0 {
@@ -175,11 +175,12 @@ mod tests {
 
     #[test]
     fn the_window_grows_with_the_candidates_examined_until_one_matches() {
-        assert_eq!(read_ahead(4, 0, 0, 0), 64);
+        assert_eq!(read_ahead(4, 0, 0, 0), 256);
         assert_eq!(read_ahead(4, 20, 0, 0), 16);
         assert_eq!(read_ahead(4, 20, 16, 0), 16);
         assert_eq!(read_ahead(4, 20, 17, 0), 17);
-        assert_eq!(read_ahead(4, 20, 100, 0), 64);
+        assert_eq!(read_ahead(4, 20, 100, 0), 100);
+        assert_eq!(read_ahead(4, 20, 1000, 0), 256);
         assert_eq!(read_ahead(4, 20, 100, 1), 16);
         assert_eq!(read_ahead(1, 1, 3, 0), 4);
     }
