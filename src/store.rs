@@ -688,6 +688,37 @@ mod tests {
         assert!(!kept.holds(&fixture.root));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_the_codex_logs_with_a_gap_is_not_kept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new("codex-gap");
+        let id = "0f900000-0000-7000-8000-000000000003";
+        let name = format!("rollout-2026-01-02T03-04-05-{id}.jsonl");
+        let plain = fixture.write(&format!("codex/sessions/2026/01/02/{name}"), &["{}"]);
+        let stale = fixture.write(&format!("codex/archived_sessions/{name}.zst"), &[""]);
+        let origin = Origin::Codex {
+            archived: false,
+            subagent: false,
+        };
+        let recorded = fixture.root.join("before").join(&name);
+        let session = Session::new(origin, id.to_string(), Some(recorded));
+        let allow = |mode| {
+            let day = plain.parent().unwrap();
+            fs::set_permissions(day, fs::Permissions::from_mode(mode)).unwrap();
+            fs::read_dir(day).is_ok()
+        };
+        if allow(0o000) {
+            return; // Root may read it all the same.
+        }
+        let found = fixture.stores.locate(&session);
+        allow(0o700);
+        assert!(matches!(found, Lookup::Found(log) if log == stale));
+        // The plain log comes first as soon as its folder can be listed.
+        assert!(matches!(fixture.stores.locate(&session), Lookup::Found(log) if log == plain));
+    }
+
     #[test]
     fn a_name_that_two_sessions_share_is_ambiguous() {
         let fixture = Fixture::new("claude");
