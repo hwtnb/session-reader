@@ -308,7 +308,16 @@ fn as_id_prefix(text: &str) -> Option<String> {
     ID_PREFIX_RE.is_match(text).then(|| text.to_lowercase())
 }
 
-fn sniff_tool(path: &Path) -> Result<Tool> {
+/// What to do with the rest of a transcript whose start tells its format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    /// It may be damaged, which is to be reported.
+    Check,
+    /// The whole transcript is read next, which reports the same.
+    ReadNext,
+}
+
+fn sniff_tool(path: &Path, rest: Rest) -> Result<Tool> {
     let mut lines = JsonLines::open(path)?;
     let mut tool = None;
     for record in lines.by_ref().take(22) {
@@ -329,7 +338,9 @@ fn sniff_tool(path: &Path) -> Result<Tool> {
         };
         break;
     }
-    lines.finish_prefix()?;
+    if tool.is_none() || rest == Rest::Check {
+        lines.finish_prefix()?;
+    }
     tool.ok_or_else(|| Error::NotATranscript(path.to_path_buf()))
 }
 
@@ -403,6 +414,16 @@ impl Stores {
     /// name. Finding nothing is an error only where part of a store could
     /// not be searched.
     pub fn resolve(&self, reference: &str, only: Option<Tool>, subagents: bool) -> Result<Matches> {
+        self.matches(reference, only, subagents, Rest::Check)
+    }
+
+    fn matches(
+        &self,
+        reference: &str,
+        only: Option<Tool>,
+        subagents: bool,
+        rest: Rest,
+    ) -> Result<Matches> {
         let text = trim(reference).trim_matches(['`', '"', '\'']);
         if text.is_empty() {
             return Err(Error::EmptyReference);
@@ -412,7 +433,7 @@ impl Stores {
         let matches = if is_file(&path, &mut blocked) {
             let tool = match only {
                 Some(tool) => tool,
-                None => sniff_tool(&path)?,
+                None => sniff_tool(&path, rest)?,
             };
             Matches {
                 sessions: vec![self.session_at(tool, &path)?],
@@ -504,7 +525,8 @@ impl Stores {
         only: Option<Tool>,
         subagents: bool,
     ) -> Result<Located> {
-        let Matches { mut sessions, by } = self.resolve(reference, only, subagents)?;
+        let Matches { mut sessions, by } =
+            self.matches(reference, only, subagents, Rest::ReadNext)?;
         if sessions.len() > 1 {
             sort_newest_first(&mut sessions);
             return Err(Error::Ambiguous {
