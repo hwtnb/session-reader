@@ -1,5 +1,6 @@
 //! The records of a transcript: one JSON object per line.
 
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -191,22 +192,41 @@ impl<R: BufRead> JsonLines<R> {
 
     pub fn next_with<T>(&mut self, parse: impl Fn(&str) -> Option<T>) -> Option<Result<T>> {
         loop {
-            self.buffer.clear();
-            match self.reader.read_until(b'\n', &mut self.buffer) {
-                Ok(0) => return None,
-                Ok(_) => {}
+            let read = match self.reader.fill_buf() {
+                Ok([]) => return None,
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Some(Err(read_error(&self.path, e))),
-            }
-            let text = String::from_utf8_lossy(&self.buffer);
-            let line = trim(&text);
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(record) = parse(line) {
+            };
+            let record = if let Some(end) = memchr::memchr(b'\n', read) {
+                // The reader holds the whole line: parse it where it is.
+                let record = parse_line(&read[..end], &parse);
+                self.reader.consume(end + 1);
+                record
+            } else {
+                self.buffer.clear();
+                if let Err(e) = self.reader.read_until(b'\n', &mut self.buffer) {
+                    return Some(Err(read_error(&self.path, e)));
+                }
+                parse_line(&self.buffer, &parse)
+            };
+            if let Some(record) = record {
                 return Some(Ok(record));
             }
         }
     }
+}
+
+fn parse_line<T>(line: &[u8], parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    // Almost every line is valid, which is much faster to check than to
+    // convert with replacements.
+    let text = match std::str::from_utf8(line) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(line),
+    };
+    Some(trim(&text))
+        .filter(|line| !line.is_empty())
+        .and_then(parse)
 }
 
 impl<R: BufRead> Iterator for JsonLines<R> {
@@ -220,6 +240,18 @@ impl<R: BufRead> Iterator for JsonLines<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_the_same_whether_or_not_the_reader_holds_all_of_it() {
+        let text = "{\"a\": 1}\r\n\n  \nnot json\n{\"b\": \"\u{8a2d}\u{8a08}\"}\n{\"c\": 3}";
+        for capacity in [1, 2, 7, 9, 10, 11, 1000] {
+            let reader = BufReader::with_capacity(capacity, text.as_bytes());
+            let records: Vec<_> = JsonLines::new(reader, Path::new("some.jsonl"))
+                .map(|record| Value::Object(record.unwrap()).to_string())
+                .collect();
+            assert_eq!(records, [r#"{"a":1}"#, r#"{"b":"設計"}"#, r#"{"c":3}"#]);
+        }
+    }
 
     #[test]
     fn a_failed_read_is_not_the_end_of_the_transcript() {

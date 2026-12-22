@@ -9,17 +9,23 @@ use regex::Regex;
 
 pub type Time = Timestamp;
 
-/// The start of an ISO-8601 timestamp in UTC, as transcripts record them.
+/// The start of an ISO-8601 timestamp in UTC, as transcripts record them:
+/// `YYYY-MM-DDTHH:MM:SS`, or with a space for the `T`. Every record has one.
 pub fn parse(stamp: &str) -> Option<Time> {
-    static STAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})")
-            .unwrap()
-    });
-    let found = STAMP_RE.captures(stamp)?;
-    let part = |index: usize| found[index].parse::<i8>().ok();
-    let year = found[1].parse::<i16>().ok().filter(|year| *year > 0)?;
-    let date = Date::new(year, part(2)?, part(3)?).ok()?;
-    let time = civil::Time::new(part(4)?, part(5)?, part(6)?, 0).ok()?;
+    let stamp = stamp.as_bytes().first_chunk::<19>()?;
+    let separated = [(4, b'-'), (7, b'-'), (13, b':'), (16, b':')]
+        .iter()
+        .all(|&(at, separator)| stamp[at] == separator);
+    if !separated || !matches!(stamp[10], b'T' | b' ') {
+        return None;
+    }
+    let digit = |at: usize| stamp[at].is_ascii_digit().then(|| stamp[at] - b'0');
+    let part = |at: usize| i8::try_from(digit(at)? * 10 + digit(at + 1)?).ok();
+    let year = i16::from(part(0)?) * 100 + i16::from(part(2)?);
+    let date = Date::new(year, part(5)?, part(8)?)
+        .ok()
+        .filter(|_| year > 0)?;
+    let time = civil::Time::new(part(11)?, part(14)?, part(17)?, 0).ok()?;
     TimeZone::UTC.to_timestamp(date.to_datetime(time)).ok()
 }
 
@@ -71,6 +77,12 @@ mod tests {
             "2026-01-02T24:00:00Z",
             "2026-01-02T23:59:60Z",
             "0000-01-02T03:04:05Z",
+            "2026-01-02T03:04:0",
+            "2026-01-02t03:04:05Z",
+            "2026-01-02T03-04-05Z",
+            "2026-01-02T03:04:/5Z",
+            "+026-01-02T03:04:05Z",
+            "２026-01-02T03:04:05Z",
         ] {
             assert_eq!(parse(stamp), None, "{stamp}");
         }

@@ -17,18 +17,31 @@ pub fn trim_start(text: &str) -> &str {
 
 /// Collapse whitespace runs; `limit` 0 means no truncation.
 pub fn one_line(text: &str, limit: usize) -> String {
-    let joined = text
-        .split(is_space)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if limit > 0 && joined.chars().count() > limit {
-        let mut cut: String = joined.chars().take(limit - 1).collect();
-        cut.push('…');
-        cut
-    } else {
-        joined
+    let mut line = String::new();
+    let mut count = 0;
+    // Where the text ends if it has to make room for the `…`.
+    let mut cut = 0;
+    for word in text.split(is_space).filter(|word| !word.is_empty()) {
+        let space = if line.is_empty() { "" } else { " " };
+        if limit == 0 {
+            line.push_str(space);
+            line.push_str(word);
+            continue;
+        }
+        for c in space.chars().chain(word.chars()) {
+            if count == limit {
+                line.truncate(cut);
+                line.push('…');
+                return line;
+            }
+            line.push(c);
+            count += 1;
+            if count < limit {
+                cut = line.len();
+            }
+        }
     }
+    line
 }
 
 pub fn char_len(text: &str) -> usize {
@@ -45,6 +58,9 @@ pub fn take_chars(text: &str, count: usize) -> &str {
 
 /// Key for name comparison: NFKC, full case folding, single spaces.
 pub fn norm(text: &str) -> String {
+    if text.is_ascii() {
+        return one_line(&text.to_ascii_lowercase(), 0);
+    }
     // Lower, upper, lower folds case fully: ß, ẞ and SS all meet. It would
     // also merge the dotless ı with i, and lowercasing makes the sigma that
     // ends a word a different one.
@@ -138,6 +154,10 @@ mod tests {
         assert_eq!(one_line("  a\n\tb  c ", 0), "a b c");
         assert_eq!(one_line("日本語のテキスト", 4), "日本語…");
         assert_eq!(one_line("abcd", 4), "abcd");
+        assert_eq!(one_line("ab  cd", 4), "ab …");
+        assert_eq!(one_line("ab c ", 4), "ab c");
+        assert_eq!(one_line("ab", 1), "…");
+        assert_eq!(one_line(" a ", 1), "a");
     }
 
     #[test]
@@ -162,6 +182,7 @@ mod tests {
         assert_eq!(norm("Straße  PLAN"), norm("STRASSE plan"));
         assert_eq!(norm("STRAẞE"), norm("strasse"));
         assert_eq!(norm("ｐａｒｓｅｒ"), "parser");
+        assert_eq!(norm(" A\u{1c}b\tC\n"), "a b c");
     }
 
     #[test]
