@@ -525,7 +525,7 @@ impl Codex {
             let paths = self.rollout_paths("rollout-*.jsonl*", &mut blocked);
             (!blocked.has_gap()).then_some(paths)
         });
-        let known = listed
+        let known: Vec<PathBuf> = listed
             .iter()
             .flatten()
             .filter(|path| {
@@ -534,9 +534,14 @@ impl Codex {
             })
             .cloned()
             .collect();
-        pick(best_copies(known, blocked), blocked)
-            // It may have moved since, or its folder may not be readable.
-            .or_else(|| pick(self.rollouts(&name, blocked), blocked))
+        // If a copy is gone, the log may have moved, and one left behind may be
+        // outdated.
+        if known.iter().all(|path| is_file(path, blocked))
+            && let Some(path) = pick(best_copies(known, blocked), blocked)
+        {
+            return Some(path);
+        }
+        pick(self.rollouts(&name, blocked), blocked)
     }
 
     /// Thread names from the file Codex keeps beside the index.

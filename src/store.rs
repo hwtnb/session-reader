@@ -665,6 +665,14 @@ mod tests {
         fs::create_dir_all(moved.parent().unwrap()).unwrap();
         fs::rename(&archived, &moved).unwrap();
         assert!(matches!(stores.locate(&indexed), Lookup::Found(log) if log == moved));
+        // Not even a compressed copy left behind passes for it.
+        let left = fixture.write(&format!("codex/archived_sessions/{name}.zst"), &[""]);
+        let again = Codex::new(fixture.root.join("codex"));
+        fs::rename(&moved, &archived).unwrap();
+        assert!(matches!(again.locate(&indexed), Lookup::Found(log) if log == archived));
+        fs::rename(&archived, &moved).unwrap();
+        assert!(matches!(again.locate(&indexed), Lookup::Found(log) if log == moved));
+        fs::remove_file(left).unwrap();
         fs::rename(&moved, &archived).unwrap();
         let unknown = Session::new(origin, id.replace('1', "2"), None);
         assert!(matches!(stores.locate(&unknown), Lookup::Missing));
