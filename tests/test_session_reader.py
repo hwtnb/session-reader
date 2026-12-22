@@ -1103,11 +1103,13 @@ class ReviewFindingTests(StoreFixture):
 
             expected = (sr.EXIT_ERROR, "", "cannot decompress %s; the file may be damaged\n" % packed)
             for label, data in [("empty", b""), ("invalid", b"broken"), ("truncated", first[:len(first) // 2]),
-                                ("bad later frame", whole + b"broken"), ("short second frame", first + last[:-1])]:
+                                ("bad later frame", whole + b"broken"), ("short second frame", first + last[:-1]),
+                                ("reserved bit", first[:4] + bytes([first[4] | 8]) + first[5:] + last)]:
                 with self.subTest(damage=label):
                     with open(packed, "wb") as handle:
                         handle.write(data)
                     self.assertEqual(self.run_cli("resolve", packed), expected)
+                    self.assertEqual(self.run_cli(packed, "--out", target), expected)
                     self.assertEqual(self.run_cli(packed, "--tool", "codex", "--out", target), expected)
                     self.assertFalse(os.path.exists(target))
 
@@ -1155,6 +1157,7 @@ class ReviewFindingTests(StoreFixture):
                 with self.subTest(damage=label):
                     store(data)
                     self.assertEqual(self.run_cli("resolve", packed), expected)
+                    self.assertEqual(self.run_cli(packed, "--out", target), expected)
                     self.assertEqual(self.run_cli(packed, "--tool", "codex", "--out", target), expected)
                     self.assertFalse(os.path.exists(target))
 
