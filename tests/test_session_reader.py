@@ -2419,11 +2419,13 @@ class ValueTests(StoreFixture):
 
     def test_a_column_named_rowid_does_not_change_which_thread_an_id_finds(self):
         ids = ["01a2025a-0000-7000-8000-00000000060%d" % number for number in range(2)]
-        for column, value in (("rowid", 7), ("RowID", None)):
+        for column in ("rowid integer default 7", "RowID integer",
+                       "rowid integer generated always as (length(id)) virtual",
+                       "RowID integer generated always as (null) stored"):
             with self.subTest(column=column), tempfile.TemporaryDirectory(dir=self.root) as home:
                 con = sqlite3.connect(os.path.join(home, "state_5.sqlite"))
-                con.execute("create table threads (id text primary key, rollout_path text, %s integer)" % column)
-                con.executemany("insert into threads values (?, '', ?)", [(sid, value) for sid in ids])
+                con.execute("create table threads (id text primary key, rollout_path text, %s)" % column)
+                con.executemany("insert into threads (id, rollout_path) values (?, '')", [(sid,) for sid in ids])
                 con.commit()
                 con.close()
                 with mock.patch.dict(os.environ, {"CODEX_HOME": home}):

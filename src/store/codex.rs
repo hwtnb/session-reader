@@ -644,11 +644,14 @@ impl Codex {
         } else {
             args.push(format!("{}%", query.id_prefix.to_lowercase()));
             let plain = format!("{sql} where id like ?");
-            // A column of that name would stand for something else.
-            if columns
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case("rowid"))
-            {
+            // A column of that name would stand for something else. Generated
+            // ones are not among `columns`.
+            let hidden = con
+                .prepare(
+                    "select 1 from pragma_table_xinfo('threads') where name = 'rowid' collate nocase",
+                )?
+                .exists([])?;
+            if hidden {
                 con.prepare(&plain)?
             } else {
                 // An index holds the ids and is much smaller than the table,
