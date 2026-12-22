@@ -420,7 +420,7 @@ fn best_copies(paths: Vec<PathBuf>, blocked: &mut Blocked) -> Vec<Rollout> {
 pub struct Codex {
     root: PathBuf,
     /// All rollouts there were when one was first looked for; none if a
-    /// folder could not be listed then.
+    /// folder could not be listed in full then.
     listed: OnceLock<Option<Vec<PathBuf>>>,
 }
 
@@ -521,9 +521,9 @@ impl Codex {
         // folders of all days would take longer than reading most logs.
         // With a gap in the list, an outdated copy could pass for the log.
         let listed = self.listed.get_or_init(|| {
-            let mut gaps = Blocked::default();
-            let paths = self.rollout_paths("rollout-*.jsonl*", &mut gaps);
-            gaps.first().is_none().then_some(paths)
+            let mut blocked = Blocked::default();
+            let paths = self.rollout_paths("rollout-*.jsonl*", &mut blocked);
+            (!blocked.has_gap()).then_some(paths)
         });
         let known = listed
             .iter()

@@ -97,6 +97,7 @@ pub fn too_many_open_files(error: &io::Error) -> bool {
 pub struct Blocked {
     paths: Vec<PathBuf>,
     open_file_limit: Option<PathBuf>,
+    gap: bool,
 }
 
 impl Blocked {
@@ -117,6 +118,12 @@ impl Blocked {
     /// which a later attempt with fewer of them open can get past.
     pub fn open_file_limit(&self) -> Option<&Path> {
         self.open_file_limit.as_deref()
+    }
+
+    /// Whether some folder could not be listed in full, for whatever reason:
+    /// what is in it may be found by a later attempt.
+    pub fn has_gap(&self) -> bool {
+        self.gap
     }
 
     /// The one to report: the first by name.
@@ -213,12 +220,22 @@ pub fn glob(base: &Path, segments: &[&str], blocked: &mut Blocked) -> Vec<PathBu
         Ok(entries) => entries,
         Err(error) => {
             blocked.failed(base, &error);
+            blocked.gap |= match fs::metadata(base) {
+                Ok(meta) => meta.is_dir(),
+                // Unlike a link to nowhere, what is not there hides nothing.
+                Err(_) => !base
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            };
             return found;
         }
     };
     // Close this directory before descending, including on a sequential retry.
     let paths: Vec<_> = entries
-        .flatten()
+        .filter_map(|entry| {
+            blocked.gap |= entry.is_err();
+            entry.ok()
+        })
         .filter(|entry| wildcard(segment, &entry.file_name().to_string_lossy()))
         .map(|entry| entry.path())
         .collect();
@@ -246,6 +263,26 @@ mod tests {
         assert!(!wildcard("*", ".DS_Store"));
         assert!(wildcard("local_*.json", "local_1.json"));
         assert!(!wildcard("state_*.sqlite", "state_5.sqlite-wal"));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_leaves_no_gap() {
+        let root = std::env::temp_dir().join(format!("session-reader-glob-{}", std::process::id()));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/x.log"), "").unwrap();
+        fs::write(root.join("file"), "").unwrap();
+        let mut blocked = Blocked::default();
+        assert!(glob(&root.join("none"), &["*"], &mut blocked).is_empty());
+        let found = glob(&root, &["*", "*.log"], &mut blocked);
+        assert_eq!(found, [root.join("a").join("x.log")]);
+        assert!(!blocked.has_gap());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nowhere", root.join("link")).unwrap();
+            assert_eq!(glob(&root, &["*", "*.log"], &mut blocked), found);
+            assert!(blocked.has_gap() && blocked.first().is_none());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
