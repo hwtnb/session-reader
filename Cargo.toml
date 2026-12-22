@@ -27,3 +27,5 @@ mod_module_files = "warn"
 
 [profile.release]
 strip = true
+lto = true
+codegen-units = 1
