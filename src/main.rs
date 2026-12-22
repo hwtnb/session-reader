@@ -214,7 +214,9 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
     drop(entries);
     let text = document.text();
     let length = char_len(&text);
-    let destination = match args.output() {
+    let output = args.output();
+    let spilled = matches!(output, Output::Auto { .. });
+    let destination = match output {
         Output::Index => {
             let report = format!(
                 "{}\n\nIndex only ({} chars, {} lines); no transcript was printed or written.\n\
@@ -244,6 +246,14 @@ fn cmd_show(args: &ShowArgs, stores: &Stores) -> Outcome {
         destination.path().display(),
         document.index(false)
     );
+    if spilled {
+        // Whatever reads this through a pipe would otherwise find nothing
+        // and not know why.
+        error::complain(
+            "note: the transcript went to a file; standard output has only the index. \
+             Add --stdout to pipe the transcript.",
+        );
+    }
     Ok((report, Exit::Done))
 }
 

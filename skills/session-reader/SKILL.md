@@ -174,6 +174,11 @@ Choose the detail level with `--detail` instead of filtering the output with
 output with `tail -N`: a report usually opens with its conclusion, and a guessed
 number of lines drops exactly that part.
 
+If you do pipe the output to another command, for example to look for a word,
+add `--stdout`. Without it, a long transcript goes to a file and the pipe gets
+only the header and the index, so a search finds nothing even when the text is
+there (a note on standard error says so).
+
 The default, `--detail dialogue`, shows what the user and the agent said plus
 one line per tool call (`- → Bash: cargo test  (output 3,812 chars, not shown)`;
 where the transcript records a failing exit code it reads `(exit 1, output …)`).

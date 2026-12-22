@@ -1975,6 +1975,11 @@ def cmd_show(args):
         hidden = len(index) - 2 * INDEX_EDGE
         index = index[:INDEX_EDGE] + ["- … %d turns not listed; every turn starts with a `## Turn N` line in the file" % hidden] + index[-INDEX_EDGE:]
     print("\n".join(index))
+    if not args.out:
+        # Whatever reads this through a pipe would otherwise find nothing and
+        # not know why.
+        complain("note: the transcript went to a file; standard output has only the index. "
+                 "Add --stdout to pipe the transcript.")
     return 0
 
 

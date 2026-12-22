@@ -901,6 +901,17 @@ class MessageAndIndexTests(StoreFixture):
                     kept.append(re.findall(r"^(?:## |> \[note\]).*", out, re.MULTILINE))
                 self.assertEqual(*kept)
 
+    def test_only_a_spill_nobody_asked_for_is_noted(self):
+        note = ("note: the transcript went to a file; standard output has only the index. "
+                "Add --stdout to pipe the transcript.\n")
+        target = os.path.join(self.root, "asked.md")
+        for extra, expected in ((("--inline-limit", "10"), note), ((), ""), (("--stdout", "--inline-limit", "10"), ""),
+                                (("--index", "--inline-limit", "10"), ""), (("--out", target, "--inline-limit", "10"), "")):
+            with self.subTest(extra=extra):
+                code, out, err = self.run_cli(AGY_ID, *extra)
+                self.assertEqual((code, err), (0, expected))
+                self.assertEqual("written to:" in out, bool(expected) or "--out" in extra)
+
     def test_index_matches_selected_transcript_without_writing_it(self):
         folder = os.path.join(self.env["TMPDIR"], "session-reader")
         for detail, selection in (

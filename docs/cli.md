@@ -36,7 +36,7 @@ Passing a bare reference with no subcommand is treated as `show <REF>`, except f
 | `--out <PATH>` | none | Write the transcript to `<PATH>` and print an index; refuses to overwrite the source transcript or any file kept by the three tools |
 | `--index` | off | Print only the header and complete turn index without printing or writing a transcript; cannot be combined with `--stdout` or `--out <PATH>` |
 | `--stdout` | off | Print the entire transcript to stdout even when it exceeds `--inline-limit` |
-| `--inline-limit <CHARS>` | `20000` | Character limit above which transcripts spill to a temporary file and print an index (showing the first and last 40 turns past 80) |
+| `--inline-limit <CHARS>` | `20000` | Character limit above which transcripts spill to a temporary file and print an index (showing the first and last 40 turns past 80); a note on standard error says so |
 
 ### `list`
 
