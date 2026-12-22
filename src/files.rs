@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use std::{fs, io};
+use std::{fs, io, thread};
 
 use crate::time::{self, Time};
 
@@ -165,6 +165,36 @@ impl FileId {
     }
 }
 
+/// The result of `read` for each item, in their order. Opening a file is
+/// mostly waiting, so a few threads share many of them. More files are open
+/// at a time than one after another: a caller that must not fail for that
+/// reads again what `too_many_open_files` stopped.
+pub fn read_each<T: Sync, R: Send>(items: &[T], read: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const MAX_READERS: usize = 8;
+    /// Fewer are read sooner than a thread starts.
+    const WORTH_A_THREAD: usize = 4;
+
+    let read_part = |part: &[T]| part.iter().map(&read).collect::<Vec<_>>();
+    let readers = thread::available_parallelism().map_or(1, |n| n.get().min(MAX_READERS));
+    let part = items.len().div_ceil(readers).max(WORTH_A_THREAD);
+    let mut parts = items.chunks(part);
+    let first = parts.next().unwrap_or_default();
+    thread::scope(|scope| {
+        let read_part = &read_part;
+        let jobs: Vec<_> = parts
+            .map(|part| {
+                let job = thread::Builder::new().spawn_scoped(scope, move || read_part(part));
+                (part, job)
+            })
+            .collect();
+        let mut results = read_part(first);
+        for (part, job) in jobs {
+            results.extend(job.map_or_else(|_| read_part(part), |job| job.join().unwrap()));
+        }
+        results
+    })
+}
+
 /// Paths under `base` whose components match `segments` in turn. A folder
 /// that may not be listed is noted, not ignored.
 pub fn glob(base: &Path, segments: &[&str], blocked: &mut Blocked) -> Vec<PathBuf> {
@@ -216,6 +246,15 @@ mod tests {
         assert!(!wildcard("*", ".DS_Store"));
         assert!(wildcard("local_*.json", "local_1.json"));
         assert!(!wildcard("state_*.sqlite", "state_5.sqlite-wal"));
+    }
+
+    #[test]
+    fn results_keep_the_order_of_the_items() {
+        for count in [0, 1, 4, 5, 33, 100] {
+            let items: Vec<usize> = (0..count).collect();
+            let doubled: Vec<usize> = items.iter().map(|item| item * 2).collect();
+            assert_eq!(read_each(&items, |item| item * 2), doubled);
+        }
     }
 
     #[test]

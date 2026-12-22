@@ -521,7 +521,6 @@ impl Codex {
 
     /// Threads as the rollout files alone tell of them.
     fn threads_in_files(&self, id_prefix: &str, blocked: &mut Blocked) -> Vec<Session> {
-        let names = self.names();
         let wanted = id_prefix.to_lowercase();
         let mut newest: BTreeMap<ThreadId, PathBuf> = BTreeMap::new();
         for rollout in self.rollouts(&format!("rollout-*-{id_prefix}*"), blocked) {
@@ -529,6 +528,10 @@ impl Codex {
                 newest.insert(rollout.thread, rollout.path);
             }
         }
+        if newest.is_empty() {
+            return Vec::new();
+        }
+        let names = self.names();
         newest
             .into_iter()
             .map(|(ThreadId(id), path)| {
@@ -586,7 +589,7 @@ impl Codex {
                 format!("{default} as {name}")
             }
         };
-        let mut sql = format!(
+        let sql = format!(
             "select id, rollout_path, {}, {}, {}, {}, {}, {}, {}, {} from threads",
             col("name", "''"),
             col("title", "''"),
@@ -598,11 +601,18 @@ impl Codex {
             col("updated_at_ms", "null"),
         );
         let mut args: Vec<String> = Vec::new();
-        if !query.id_prefix.is_empty() {
-            sql.push_str(" where id like ?");
+        let mut statement = if query.id_prefix.is_empty() {
+            con.prepare(&sql)?
+        } else {
             args.push(format!("{}%", query.id_prefix.to_lowercase()));
-        }
-        let mut statement = con.prepare(&sql)?;
+            // An index holds the ids and is much smaller than the table,
+            // whose rows hold messages. The order is the table's either way.
+            con.prepare(&format!(
+                "{sql} where rowid in (select rowid from threads where id like ?)"
+            ))
+            // A table can be without row ids.
+            .or_else(|_| con.prepare(&format!("{sql} where id like ?")))?
+        };
         let mut rows = statement.query(rusqlite::params_from_iter(args))?;
         let mut sessions = Vec::new();
         let non_empty = |text: String| Some(text).filter(|text| !text.is_empty());

@@ -6,8 +6,9 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::thread;
 
+use memchr::memmem::Finder;
+use memchr::{memchr, memrchr};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -16,7 +17,9 @@ use crate::error::{Error, Result};
 use crate::event::{
     Call, Conversation, Detail, Elsewhere, Entry, Event, ToolResult, content_field, flatten_content,
 };
-use crate::files::{Blocked, env_or, glob, home, is_file, too_many_open_files, try_modified};
+use crate::files::{
+    Blocked, env_or, glob, home, is_file, read_each, too_many_open_files, try_modified,
+};
 use crate::json::{self, Filter, Want, is_set, parse_record, str_field, text_or};
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session};
@@ -70,58 +73,98 @@ fn read_ends(path: &Path) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     const TAIL: u64 = 1_048_576;
     let size = fs::metadata(path)?.len();
     let mut file = fs::File::open(path)?;
-    let mut head = Vec::new();
+    let mut head = Vec::with_capacity(size.min(HEAD) as usize);
     (&mut file).take(HEAD).read_to_end(&mut head)?;
     if size > HEAD + TAIL {
         file.seek(SeekFrom::Start(size - TAIL))?;
     }
-    let mut tail = Vec::new();
+    let mut tail = Vec::with_capacity(size.saturating_sub(HEAD).min(TAIL) as usize);
     file.read_to_end(&mut tail)?;
 
     Ok((head, tail))
 }
 
+/// The lines that hold one of the needles, in order.
+struct LinesWith<'a, const N: usize> {
+    chunk: &'a [u8],
+    /// Where the next line starts.
+    at: usize,
+    needles: [Finder<'static>; N],
+    /// Where each needle is next, from `at` on.
+    next: [Option<usize>; N],
+}
+
+impl<'a, const N: usize> LinesWith<'a, N> {
+    fn new(chunk: &'a [u8], needles: [&'static str; N]) -> Self {
+        let needles = needles.map(Finder::new);
+        let next = needles.each_ref().map(|needle| needle.find(chunk));
+        Self {
+            chunk,
+            at: 0,
+            needles,
+            next,
+        }
+    }
+}
+
+impl<'a, const N: usize> Iterator for LinesWith<'a, N> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let found = self.next.iter().flatten().min().copied()?;
+        let start =
+            memrchr(b'\n', &self.chunk[self.at..found]).map_or(self.at, |at| self.at + at + 1);
+        let end = memchr(b'\n', &self.chunk[found..]).map_or(self.chunk.len(), |at| found + at);
+        self.at = end;
+        for (needle, next) in self.needles.iter().zip(&mut self.next) {
+            if next.is_some_and(|at| at < end) {
+                *next = needle.find(&self.chunk[end..]).map(|at| end + at);
+            }
+        }
+        Some(&self.chunk[start..end])
+    }
+}
+
 fn scan_meta(head: &[u8], tail: &[u8]) -> Meta {
+    const TITLES: [&str; 2] = ["-title\"", "\"agent-name\""];
+
     let mut meta = Meta::default();
     let record_of = |raw: &[u8]| std::str::from_utf8(raw).ok().and_then(parse_record);
-    for (is_head, chunk) in [(true, head), (false, tail)] {
-        for raw in chunk.split(|byte| *byte == b'\n') {
-            if contains(raw, b"-title\"") || contains(raw, b"\"agent-name\"") {
-                let Some(record) = record_of(raw) else {
-                    continue;
-                };
-                let (slot, key) = match str_field(&record, "type") {
-                    "custom-title" => (&mut meta.custom_title, "customTitle"),
-                    "ai-title" => (&mut meta.ai_title, "aiTitle"),
-                    "agent-name" => (&mut meta.agent_name, "agentName"),
-                    _ => continue,
-                };
-                if let Some(value) = non_empty(str_field(&record, key)) {
-                    *slot = Some(value);
-                }
-            } else if is_head
-                && (meta.cwd.is_none() || meta.preview.is_none())
-                && contains(raw, b"\"cwd\"")
-            {
-                let Some(record) = record_of(raw) else {
-                    continue;
-                };
-                if meta.cwd.is_none() {
-                    meta.cwd = non_empty(str_field(&record, "cwd"));
-                }
-                let content = record
-                    .get("message")
-                    .and_then(|message| message.get("content"))
-                    .and_then(Value::as_str);
-                if let Some(content) = content
-                    && meta.preview.is_none()
-                    && str_field(&record, "type") == "user"
-                    && !is_set(record.get("isMeta"))
-                    && !content.starts_with('<')
-                {
-                    meta.preview = non_empty(&one_line(&REMINDER_RE.replace_all(content, ""), 100));
-                }
+    for chunk in [head, tail] {
+        for record in LinesWith::new(chunk, TITLES).filter_map(record_of) {
+            let (slot, key) = match str_field(&record, "type") {
+                "custom-title" => (&mut meta.custom_title, "customTitle"),
+                "ai-title" => (&mut meta.ai_title, "aiTitle"),
+                "agent-name" => (&mut meta.agent_name, "agentName"),
+                _ => continue,
+            };
+            if let Some(value) = non_empty(str_field(&record, key)) {
+                *slot = Some(value);
             }
+        }
+    }
+    let is_title = |raw: &[u8]| TITLES.iter().any(|title| contains(raw, title.as_bytes()));
+    for raw in LinesWith::new(head, ["\"cwd\""]) {
+        if meta.cwd.is_some() && meta.preview.is_some() {
+            break;
+        }
+        let Some(record) = Some(raw).filter(|raw| !is_title(raw)).and_then(record_of) else {
+            continue;
+        };
+        if meta.cwd.is_none() {
+            meta.cwd = non_empty(str_field(&record, "cwd"));
+        }
+        let content = record
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str);
+        if let Some(content) = content
+            && meta.preview.is_none()
+            && str_field(&record, "type") == "user"
+            && !is_set(record.get("isMeta"))
+            && !content.starts_with('<')
+        {
+            meta.preview = non_empty(&one_line(&REMINDER_RE.replace_all(content, ""), 100));
         }
     }
     meta
@@ -203,37 +246,12 @@ impl LogMetadata {
     }
 }
 
-/// Read independent logs concurrently and keep directory order for ties.
+/// Keeps directory order for ties.
 fn read_log_metadata(paths: &[PathBuf], window: Window) -> Vec<LogMetadata> {
-    const MAX_READERS: usize = 8;
-
-    let read = |paths: &[PathBuf]| {
-        paths
-            .iter()
-            .map(|path| {
-                LogMetadata::read(path, window, try_modified(path), |meta| {
-                    meta.read_title_file(path)
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    let readers = thread::available_parallelism().map_or(1, |n| n.get().min(MAX_READERS));
-    let mut chunks = paths.chunks(paths.len().div_ceil(readers).max(1));
-    let first = chunks.next().unwrap_or_default();
-    let mut logs = thread::scope(|scope| {
-        let jobs: Vec<_> = chunks
-            .map(|part| {
-                (
-                    part,
-                    thread::Builder::new().spawn_scoped(scope, move || read(part)),
-                )
-            })
-            .collect();
-        let mut logs = read(first);
-        for (part, job) in jobs {
-            logs.extend(job.map_or_else(|_| read(part), |job| job.join().unwrap()));
-        }
-        logs
+    let mut logs = read_each(paths, |path| {
+        LogMetadata::read(path, window, try_modified(path), |meta| {
+            meta.read_title_file(path)
+        })
     });
     for (log, path) in logs.iter_mut().zip(paths) {
         log.retry(path, window);
@@ -412,23 +430,27 @@ fn followers(log: &Path, own_id: &str) -> Vec<(String, PathBuf)> {
         Some(folder) if !folder.as_os_str().is_empty() => folder,
         _ => Path::new("."),
     };
-    let unreported = &mut Blocked::default();
-    let mut found = Vec::new();
-    for other in glob(folder, &["*.jsonl"], unreported) {
-        let id = session_id(&other);
+    let others = glob(folder, &["*.jsonl"], &mut Blocked::default());
+    let names_this = |other: &PathBuf| -> io::Result<bool> {
         // Opening anything but a file can wait for ever.
-        if id == own_id || !is_file(&other, unreported) {
-            continue;
+        if session_id(other) == own_id || !fs::metadata(other)?.is_file() {
+            return Ok(false);
         }
         let mut head = Vec::new();
-        let read = fs::File::open(&other).and_then(|file| file.take(HEAD).read_to_end(&mut head));
-        if read.is_ok()
-            && contains(&head, own_id.as_bytes())
-            && went_on_from(&other, &id).as_deref() == Some(own_id)
-        {
-            found.push((id, other));
-        }
-    }
+        fs::File::open(other)?.take(HEAD).read_to_end(&mut head)?;
+        Ok(contains(&head, own_id.as_bytes()))
+    };
+    let named = read_each(&others, names_this);
+    let mut found: Vec<_> = others
+        .into_iter()
+        .zip(named)
+        .filter(|(other, named)| match named {
+            Ok(named) => *named,
+            Err(error) => too_many_open_files(error) && names_this(other).unwrap_or(false),
+        })
+        .map(|(other, _)| (session_id(&other), other))
+        .filter(|(id, other)| went_on_from(other, id).as_deref() == Some(own_id))
+        .collect();
     found.sort();
     found
 }
@@ -500,13 +522,27 @@ impl Claude {
     }
 
     fn desktop_records(files: Vec<PathBuf>) -> DesktopIndex {
+        // Each record is some 40 KB, most of it settings.
+        fn field(_: Option<&str>, key: &str) -> Want {
+            match key {
+                "sessionId" | "cliSessionId" | "title" | "cwd" | "originCwd" => Want::Whole,
+                _ => Want::Nothing,
+            }
+        }
+        let read = |path: &PathBuf| -> io::Result<Option<Value>> {
+            let text = fs::read_to_string(path)?;
+            Ok(json::select_fields(&text, field)
+                .map(Value::Object)
+                .or_else(|| serde_json::from_str(&text).ok()))
+        };
         let mut index = DesktopIndex::default();
-        for path in files {
-            let Ok(text) = fs::read_to_string(&path) else {
-                index.incomplete = true;
-                continue;
+        let records = read_each(&files, read);
+        for (path, record) in files.into_iter().zip(records) {
+            let record = match record {
+                Err(error) if too_many_open_files(&error) => read(&path),
+                record => record,
             };
-            let Ok(record) = serde_json::from_str::<Value>(&text) else {
+            let Ok(Some(record)) = record else {
                 index.incomplete = true;
                 continue;
             };
@@ -848,6 +884,24 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn lines_are_found_by_what_they_hold() {
+        let lines = |text: &'static str| -> Vec<&str> {
+            LinesWith::new(text.as_bytes(), ["ab", "cd"])
+                .map(|line| std::str::from_utf8(line).unwrap())
+                .collect()
+        };
+        assert_eq!(lines(""), [""; 0]);
+        assert_eq!(lines("x\n\ny"), [""; 0]);
+        assert_eq!(lines("ab"), ["ab"]);
+        assert_eq!(
+            lines("1 cd ab ab\nx\n2 ab\n\n3 cd\nab"),
+            ["1 cd ab ab", "2 ab", "3 cd", "ab"]
+        );
+        // Not across lines.
+        assert_eq!(lines("a\nb\nc\nd\ncd\n"), ["cd"]);
     }
 
     #[test]
