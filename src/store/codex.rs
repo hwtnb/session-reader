@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 use rusqlite::Connection;
@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::event::{
     Call, Conversation, Detail, Earlier, Entry, Event, ToolResult, content_field, flatten_content,
 };
-use crate::files::{Blocked, env_or, glob, home, is_file, modified};
+use crate::files::{Blocked, env_or, glob, home, is_file, modified, wildcard};
 use crate::json::{self, Filter, Want, as_text, is_set, str_field, text_or};
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session};
@@ -391,13 +391,44 @@ fn message(fields: &Map<String, Value>, text: String, detail: Detail) -> Option<
     }
 }
 
+/// One rollout for each file name, in name order.
+fn best_copies(paths: Vec<PathBuf>, blocked: &mut Blocked) -> Vec<Rollout> {
+    let mut found: BTreeMap<String, Rollout> = BTreeMap::new();
+    for path in paths {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = file_name.strip_suffix(".zst").unwrap_or(&file_name);
+        let Some((thread, log)) = log_ids(&path).filter(|_| stem.ends_with(".jsonl")) else {
+            continue;
+        };
+        let mut rank = |path: &Path| {
+            let text = path.to_string_lossy().into_owned();
+            (!is_file(path, blocked), text.ends_with(".zst"), text)
+        };
+        if found
+            .get(stem)
+            .is_none_or(|known| rank(&path) < rank(&known.path))
+        {
+            found.insert(stem.to_string(), Rollout { thread, log, path });
+        }
+    }
+    found.into_values().collect()
+}
+
 pub struct Codex {
     root: PathBuf,
+    /// All rollouts there were when one was first looked for.
+    listed: OnceLock<Vec<PathBuf>>,
 }
 
 impl Codex {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            listed: OnceLock::new(),
+        }
     }
 
     pub fn from_env() -> Self {
@@ -457,31 +488,14 @@ impl Codex {
     /// if the file is missing. Among existing copies, prefer the plain
     /// file, which is complete even while the compressed one is being written.
     fn rollouts(&self, name: &str, blocked: &mut Blocked) -> Vec<Rollout> {
-        let mut found: BTreeMap<String, Rollout> = BTreeMap::new();
-        for (base, segments) in self.rollout_folders(name) {
-            for path in glob(&base, &segments, blocked) {
-                let file_name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let stem = file_name.strip_suffix(".zst").unwrap_or(&file_name);
-                let Some((thread, log)) = log_ids(&path).filter(|_| stem.ends_with(".jsonl"))
-                else {
-                    continue;
-                };
-                let mut rank = |path: &Path| {
-                    let text = path.to_string_lossy().into_owned();
-                    (!is_file(path, blocked), text.ends_with(".zst"), text)
-                };
-                if found
-                    .get(stem)
-                    .is_none_or(|known| rank(&path) < rank(&known.path))
-                {
-                    found.insert(stem.to_string(), Rollout { thread, log, path });
-                }
-            }
-        }
-        found.into_values().collect()
+        best_copies(self.rollout_paths(name, blocked), blocked)
+    }
+
+    fn rollout_paths(&self, name: &str, blocked: &mut Blocked) -> Vec<PathBuf> {
+        self.rollout_folders(name)
+            .iter()
+            .flat_map(|(base, segments)| glob(base, segments, blocked))
+            .collect()
     }
 
     /// Path of the log with this id (of this thread), wherever it is now.
@@ -491,14 +505,33 @@ impl Codex {
         thread: Option<&ThreadId>,
         blocked: &mut Blocked,
     ) -> Option<PathBuf> {
-        self.rollouts(&format!("rollout-*{}.jsonl*", id.0), blocked)
-            .into_iter()
-            .find(|rollout| {
-                rollout.log == *id
-                    && thread.is_none_or(|thread| rollout.thread == *thread)
-                    && is_file(&rollout.path, blocked)
+        let name = format!("rollout-*{}.jsonl*", id.0);
+        let pick = |rollouts: Vec<Rollout>, blocked: &mut Blocked| {
+            rollouts
+                .into_iter()
+                .find(|rollout| {
+                    rollout.log == *id
+                        && thread.is_none_or(|thread| rollout.thread == *thread)
+                        && is_file(&rollout.path, blocked)
+                })
+                .map(|rollout| rollout.path)
+        };
+        // A search follows many forks back, and each time the walk through the
+        // folders of all days would take longer than reading most logs.
+        let listed = self
+            .listed
+            .get_or_init(|| self.rollout_paths("rollout-*.jsonl*", &mut Blocked::default()));
+        let known = listed
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|file| wildcard(&name, &file.to_string_lossy()))
             })
-            .map(|rollout| rollout.path)
+            .cloned()
+            .collect();
+        pick(best_copies(known, blocked), blocked)
+            // It may have moved since, or its folder may not be readable.
+            .or_else(|| pick(self.rollouts(&name, blocked), blocked))
     }
 
     /// Thread names from the file Codex keeps beside the index.

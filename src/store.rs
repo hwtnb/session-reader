@@ -660,6 +660,12 @@ mod tests {
         let recorded = fixture.root.join("codex/sessions/2026/01/02").join(&name);
         let indexed = Session::new(origin.clone(), id.to_string(), Some(recorded));
         assert!(matches!(stores.locate(&indexed), Lookup::Found(log) if log == archived));
+        // The folders are listed only once, but a log that moves is found again.
+        let moved = fixture.root.join("codex/sessions/2026/01/03").join(&name);
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&archived, &moved).unwrap();
+        assert!(matches!(stores.locate(&indexed), Lookup::Found(log) if log == moved));
+        fs::rename(&moved, &archived).unwrap();
         let unknown = Session::new(origin, id.replace('1', "2"), None);
         assert!(matches!(stores.locate(&unknown), Lookup::Missing));
 
