@@ -170,9 +170,10 @@ Exit codes for `search`:
 | The transcript in a file you choose | `--out <path>` |
 
 Choose the detail level with `--detail` instead of filtering the output with
-`grep`. To read how a turn ended, use `--detail final` rather than cutting the
-output with `tail -N`: a report usually opens with its conclusion, and a guessed
-number of lines drops exactly that part.
+`grep`. To read how a turn ended, use `--detail final` rather than piping the
+output to the shell's `tail`: a report usually opens with its conclusion, and a
+guessed number of lines drops exactly that part. (The `--tail N` option is fine:
+it keeps whole turns.)
 
 If you do pipe the output to another command, for example to look for a word,
 add `--stdout`. Without it, a long transcript goes to a file and the pipe gets
@@ -193,10 +194,13 @@ calls into one count line (`- → 7 tool calls, not shown`, or `1 tool call`).
 
 `--detail final` goes one step further: for each turn it keeps the user message,
 those notes, and what the agent said last, and counts the rest
-(`- → 5 messages and 29 tool calls, not shown`). Use it to pick up the result of
-a turn. A count line after the last message means the agent went on working after
-it, so the turn may be unfinished. Use `--detail messages` when you need how the
-agent got there.
+(`- → 5 messages and 29 tool calls, not shown`). A report can be followed by more
+work in the same turn, for example when a background task ends; such a report is
+kept too, so read all the messages shown and not only the last. Use it to pick up
+the result of a turn. A count line after the last message means the agent went on
+working after it, so the turn may be unfinished. Use `--detail messages` when you
+need how the agent got there, or when the command rejects `final` as an invalid
+value (it is older than this skill).
 
 Go deeper only where the task needs the evidence itself, and narrow it to the
 turns that matter (`--turns` takes `N`, `A-B`, `A-` for turn `A` through the

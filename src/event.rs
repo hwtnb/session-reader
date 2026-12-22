@@ -22,7 +22,7 @@ const NOTE_SUMMARY: usize = 300;
 /// How much of a session is shown. Each level adds to the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Detail {
-    /// Each request and the last message of its answer
+    /// Each request and the messages its answer ended on
     Final,
     /// Messages and a count of tool calls
     Messages,

@@ -891,6 +891,58 @@ class MessageAndIndexTests(StoreFixture):
             "> [note] [Request interrupted by user]\n\n- → 1,000 tool calls, not shown\n\n"
             "## Turn 2\n\n### User\n\nnext\n\n### Assistant\n\n- → 1 tool call, not shown\n")
 
+    def test_final_keeps_a_report_that_something_followed(self):
+        call = {"type": "tool_use", "name": "Read"}
+        def text(words):
+            return {"type": "text", "text": words}
+        # The assistant had ended its answer, and was set to work again.
+        for role, notice in (("user", "<task-notification>done</task-notification>"),
+                             ("user", "<system-reminder>a message came</system-reminder>")):
+            with self.subTest(notice=notice):
+                self.assertEqual(
+                    self.final(
+                        ("user", "request"),
+                        ("assistant", [text("looking"), call]),
+                        ("assistant", [text("**Do not merge.**")]), ("assistant", [text("Two bugs.")]),
+                        (role, notice),
+                        ("assistant", [text("checking"), call]),
+                        ("user", [{"type": "tool_result", "content": "result"}]),
+                        ("assistant", [text("Lint passed too.")]),
+                    ),
+                    "Turn 1\n\n### User\n\nrequest\n\n### Assistant\n\n- → 1 message and 1 tool call, not shown\n\n"
+                    "**Do not merge.**\n\nTwo bugs.\n\n- → 1 message and 1 tool call, not shown\n\nLint passed too.\n")
+        # A notice while a tool is at work does not end an answer.
+        self.assertEqual(
+            self.final(("user", "request"), ("assistant", [text("looking"), call]),
+                       ("user", "<task-notification>done</task-notification>"), ("assistant", [text("Done.")])),
+            "Turn 1\n\n### User\n\nrequest\n\n### Assistant\n\n- → 1 message and 1 tool call, not shown\n\nDone.\n")
+
+    def test_final_reads_the_reports_of_the_other_tools(self):
+        def item(**payload):
+            return {"type": "response_item", "payload": payload}
+        def said(role, words):
+            return item(type="message", role=role, content=[{"type": "text", "text": words}])
+        codex_call = item(type="function_call", name="shell", call_id="c", arguments="{}")
+        def step(kind, content, *calls):
+            return {"type": kind, "content": content, "tool_calls": [{"name": name} for name in calls]}
+        for tool, records in (
+            ("codex", [said("user", "request"), said("assistant", "looking"), codex_call, said("assistant", "Do not merge."),
+                       item(type="agent_message", content=[{"type": "text", "text": "worker finished"}]),
+                       said("assistant", "checking"), codex_call, said("assistant", "Lint passed too.")]),
+            ("antigravity", [step("USER_INPUT", "request"), step("PLANNER_RESPONSE", "looking", "shell"),
+                             step("PLANNER_RESPONSE", "Do not merge."), step("SYSTEM_MESSAGE", "task finished"),
+                             step("PLANNER_RESPONSE", "checking", "shell"), step("PLANNER_RESPONSE", "Lint passed too.")]),
+        ):
+            with self.subTest(tool=tool):
+                path = os.path.join(self.root, "final-%s.jsonl" % tool)
+                write_jsonl(path, records)
+                code, out, err = self.run_cli(path, "--tool", tool, "--stdout", "--detail", "final")
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(
+                    out.split("\n\n## ", 1)[1],
+                    "Turn 1\n\n### User\n\nrequest\n\n### Assistant\n\n- → 1 message and 1 tool call, not shown\n\n"
+                    "Do not merge.\n\n- → 1 message and 1 tool call, not shown\n\nLint passed too.\n")
+
     def test_final_keeps_the_notes_of_messages(self):
         for ref in (CLAUDE_ID, CLAUDE_MIX_ID, CODEX_MIX_ID, AGY_ID, AGY_MIX_ID):
             with self.subTest(ref=ref):

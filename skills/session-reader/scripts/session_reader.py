@@ -1594,12 +1594,28 @@ def split_turns(events):
     return turns
 
 
-def last_message(events):
-    """Where the assistant's last message in a turn starts. A message can be
-    recorded in pieces, so this is everything said since the tool call before
+def closing_messages(events):
+    """Positions of the messages the assistant ended on: its last one, and any
+    other that a note comes right after. Such a note, as when a background task
+    ends, sets the assistant to work again after its report. A message can be
+    recorded in pieces, so each is everything said since the tool call before
     it."""
-    said = max((i for i, e in enumerate(events) if e.kind == "assistant"), default=0)
-    return max((i + 1 for i, e in enumerate(events[:said]) if e.kind == "call"), default=0)
+    closing = set()
+    ends_here, in_message, found = True, False, False
+    for position in range(len(events) - 1, -1, -1):
+        kind = events[position].kind
+        if kind == "note":
+            ends_here = True
+        elif kind == "assistant":
+            in_message = in_message or ends_here
+            ends_here, found = False, True
+            if in_message:
+                closing.add(position)
+        elif kind == "call":
+            in_message, ends_here = False, not found
+        elif kind == "result":
+            ends_here = not found
+    return closing
 
 
 def fence(text, indent=""):
@@ -1621,7 +1637,7 @@ def render_turn(number, events, detail, results, called):
             blocks.pop()
         blocks.append(("hidden", (messages, calls)))
 
-    last = last_message(events)
+    closing = closing_messages(events)
     for position, event in enumerate(events):
         if event.level > level:
             continue
@@ -1663,7 +1679,7 @@ def render_turn(number, events, detail, results, called):
             if result is not None and result.exit_code is not None:
                 line += "\n  [exit code %d]" % result.exit_code
             blocks.append(("text", line))
-        elif detail == "final" and event.kind == "assistant" and position < last:
+        elif detail == "final" and event.kind == "assistant" and position not in closing:
             hide(1, 0)
         else:
             blocks.append(("text", event.text.strip("\n")))
@@ -2254,7 +2270,7 @@ def build_parser():
     show.add_argument("ref", help="session id, local_<id>, deep link, transcript path, or session name")
     common(show)
     show.add_argument("--detail", action=Once, choices=tuple(DETAIL_LEVEL), default="dialogue",
-                      help="final: each request and the last message of its answer; "
+                      help="final: each request and the messages its answer ended on; "
                            "messages: messages and a count of tool calls; "
                            "dialogue: messages and one line per tool call (default); "
                            "tools: adds an excerpt of each tool output; full: everything, including thinking")

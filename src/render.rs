@@ -133,18 +133,34 @@ pub fn split_turns(entries: &[Entry]) -> Vec<&[Entry]> {
     turns
 }
 
-/// Where the assistant's last message in a turn starts. A message can be
-/// recorded in pieces, so this is everything said since the tool call before
-/// it.
-fn last_message(entries: &[Entry]) -> usize {
-    let said = entries
-        .iter()
-        .rposition(|entry| matches!(entry.event, Event::Assistant(_)))
-        .unwrap_or(0);
-    entries[..said]
-        .iter()
-        .rposition(|entry| matches!(entry.event, Event::Call(_)))
-        .map_or(0, |call| call + 1)
+/// Which entries of a turn are the messages the assistant ended on: its last
+/// one, and any other that a note comes right after. Such a note, as when a
+/// background task ends, sets the assistant to work again after its report. A
+/// message can be recorded in pieces, so each is everything said since the
+/// tool call before it.
+fn closing_messages(entries: &[Entry]) -> Vec<bool> {
+    let mut closing = vec![false; entries.len()];
+    let mut ends_here = true;
+    let mut in_message = false;
+    let mut found = false;
+    for (entry, closing) in entries.iter().zip(&mut closing).rev() {
+        match entry.event {
+            Event::Note { .. } => ends_here = true,
+            Event::Assistant(_) => {
+                in_message |= ends_here;
+                ends_here = false;
+                found = true;
+                *closing = in_message;
+            }
+            Event::Call(_) => {
+                in_message = false;
+                ends_here = !found;
+            }
+            Event::Result(_) => ends_here = !found,
+            Event::User(_) | Event::Thinking(_) => {}
+        }
+    }
+    closing
 }
 
 fn fence(text: &str, indent: &str) -> String {
@@ -454,10 +470,9 @@ impl Document {
                 blocks: Vec::new(),
                 role: None,
             };
-            let last = last_message(entries);
-            for (index, entry) in entries.iter().enumerate() {
-                let earlier = matches!(entry.event, Event::Assistant(_)) && index < last;
-                if detail == Detail::Final && earlier {
+            for (entry, closing) in entries.iter().zip(closing_messages(entries)) {
+                let progress = matches!(entry.event, Event::Assistant(_)) && !closing;
+                if detail == Detail::Final && progress {
                     turn.hide(1, 0);
                 } else {
                     turn.add(&entry.event);
