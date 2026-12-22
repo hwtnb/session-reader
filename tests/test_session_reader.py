@@ -855,6 +855,52 @@ class MessageAndIndexTests(StoreFixture):
         self.assertIn("- → 1,234 tool calls, not shown\n\nprogress\n\n- → 1 tool call, not shown\n\n"
                       "> [note] [Request interrupted by user]\n\n- → 1 tool call, not shown\n", out)
 
+    def final(self, *records):
+        path = os.path.join(self.root, "final.jsonl")
+        write_jsonl(path, [dict(type=role, message={"content": content}) for role, content in records])
+        code, out, err = self.run_cli(path, "--tool", "claude", "--stdout", "--detail", "final")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(" · detail: final\n", out)
+        return out.split("\n\n## ", 1)[1]
+
+    def test_final_shows_each_request_and_the_last_message(self):
+        call = {"type": "tool_use", "name": "Read"}
+        def text(words):
+            return {"type": "text", "text": words}
+        self.assertEqual(
+            self.final(
+                ("user", "first request"),
+                ("assistant", [text("looking"), call, call]),
+                ("assistant", [text("found it"), call]),
+                # One message, recorded in pieces.
+                ("assistant", [text("**Done.**")]), ("assistant", [{"type": "thinking", "thinking": "hm"}, text("Details.")]),
+                ("user", "second request"),
+                ("assistant", [text("only answer")]),
+            ),
+            "Turn 1\n\n### User\n\nfirst request\n\n### Assistant\n\n- → 2 messages and 3 tool calls, not shown\n\n"
+            "**Done.**\n\nDetails.\n\n## Turn 2\n\n### User\n\nsecond request\n\n### Assistant\n\nonly answer\n")
+
+    def test_final_counts_what_followed_the_last_message(self):
+        call = {"type": "tool_use", "name": "Read"}
+        # The turn may still be going on, or have been cut off.
+        self.assertEqual(
+            self.final(("user", "request"), ("assistant", [{"type": "text", "text": "on it"}, call]),
+                       ("user", "[Request interrupted by user]"), ("assistant", [call] * 1000),
+                       ("user", "next"), ("assistant", [call])),
+            "Turn 1\n\n### User\n\nrequest\n\n### Assistant\n\non it\n\n- → 1 tool call, not shown\n\n"
+            "> [note] [Request interrupted by user]\n\n- → 1,000 tool calls, not shown\n\n"
+            "## Turn 2\n\n### User\n\nnext\n\n### Assistant\n\n- → 1 tool call, not shown\n")
+
+    def test_final_keeps_the_notes_of_messages(self):
+        for ref in (CLAUDE_ID, CLAUDE_MIX_ID, CODEX_MIX_ID, AGY_ID, AGY_MIX_ID):
+            with self.subTest(ref=ref):
+                kept = []
+                for detail in ("messages", "final"):
+                    code, out, err = self.run_cli(ref, "--detail", detail, "--stdout")
+                    self.assertEqual((code, err), (0, ""))
+                    kept.append(re.findall(r"^(?:## |> \[note\]).*", out, re.MULTILINE))
+                self.assertEqual(*kept)
+
     def test_index_matches_selected_transcript_without_writing_it(self):
         folder = os.path.join(self.env["TMPDIR"], "session-reader")
         for detail, selection in (
@@ -3063,14 +3109,14 @@ class ParityTests(StoreFixture):
         if can_zst():
             refs.append("codex://threads/" + CODEX_ID)
         for ref in refs:
-            for detail in ("messages", "dialogue", "tools", "full"):
+            for detail in ("final", "messages", "dialogue", "tools", "full"):
                 code, out, _ = self.same(ref, "--detail", detail, "--stdout")
                 self.assertEqual(code, 0, ref)
                 self.assertTrue(out.startswith("# "), ref)
 
     def test_values_of_the_wrong_type(self):
         for tool in KNOWN_RECORDS:
-            for detail in ("dialogue", "tools", "full"):
+            for detail in ("final", "messages", "dialogue", "tools", "full"):
                 self.same(write_wrong_types(self.root, tool), "--tool", tool, "--detail", detail, "--stdout")
 
     def test_slices(self):

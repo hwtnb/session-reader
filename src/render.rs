@@ -133,6 +133,20 @@ pub fn split_turns(entries: &[Entry]) -> Vec<&[Entry]> {
     turns
 }
 
+/// Where the assistant's last message in a turn starts. A message can be
+/// recorded in pieces, so this is everything said since the tool call before
+/// it.
+fn last_message(entries: &[Entry]) -> usize {
+    let said = entries
+        .iter()
+        .rposition(|entry| matches!(entry.event, Event::Assistant(_)))
+        .unwrap_or(0);
+    entries[..said]
+        .iter()
+        .rposition(|entry| matches!(entry.event, Event::Call(_)))
+        .map_or(0, |call| call + 1)
+}
+
 fn fence(text: &str, indent: &str) -> String {
     static TICKS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("`+").unwrap());
     let longest = TICKS_RE
@@ -168,7 +182,11 @@ enum Block {
     /// A tool call on one line; those that follow one another are not set
     /// apart by a blank line.
     CallLine(String),
-    CallCount(usize),
+    /// What is counted rather than shown.
+    Hidden {
+        messages: usize,
+        calls: usize,
+    },
     Paragraph(String),
 }
 
@@ -240,6 +258,20 @@ impl Turn<'_> {
         }
     }
 
+    /// Count something the assistant did, with what was counted just before.
+    fn hide(&mut self, more_messages: usize, more_calls: usize) {
+        self.says(Role::Assistant);
+        if let Some(Block::Hidden { messages, calls }) = self.blocks.last_mut() {
+            *messages += more_messages;
+            *calls += more_calls;
+        } else {
+            self.blocks.push(Block::Hidden {
+                messages: more_messages,
+                calls: more_calls,
+            });
+        }
+    }
+
     fn add(&mut self, event: &Event) {
         if !event.shown_at(self.detail) {
             return;
@@ -277,14 +309,10 @@ impl Turn<'_> {
                 self.paragraph(format!("> [thinking] {}", text.replace('\n', "\n> ")));
             }
             Event::Call(call) => {
-                self.says(Role::Assistant);
-                if self.detail == Detail::Messages {
-                    if let Some(Block::CallCount(count)) = self.blocks.last_mut() {
-                        *count += 1;
-                    } else {
-                        self.blocks.push(Block::CallCount(1));
-                    }
+                if self.detail <= Detail::Messages {
+                    self.hide(0, 1);
                 } else {
+                    self.says(Role::Assistant);
                     let block = self.call(call);
                     self.blocks.push(block);
                 }
@@ -354,12 +382,16 @@ impl Turn<'_> {
         let mut after_call_line = false;
         for block in self.blocks {
             let (text, is_call_line) = match block {
-                Block::CallCount(count) => {
-                    let noun = if count == 1 { "call" } else { "calls" };
-                    (
-                        format!("- → {} tool {noun}, not shown", thousands(count)),
-                        false,
-                    )
+                Block::Hidden { messages, calls } => {
+                    let counted: Vec<String> = [(messages, "message"), (calls, "tool call")]
+                        .into_iter()
+                        .filter(|(count, _)| *count > 0)
+                        .map(|(count, noun)| {
+                            let plural = if count == 1 { "" } else { "s" };
+                            format!("{} {noun}{plural}", thousands(count))
+                        })
+                        .collect();
+                    (format!("- → {}, not shown", counted.join(" and ")), false)
                 }
                 Block::CallLine(text) => (text, true),
                 Block::Paragraph(text) => (text, false),
@@ -422,8 +454,14 @@ impl Document {
                 blocks: Vec::new(),
                 role: None,
             };
-            for entry in *entries {
-                turn.add(&entry.event);
+            let last = last_message(entries);
+            for (index, entry) in entries.iter().enumerate() {
+                let earlier = matches!(entry.event, Event::Assistant(_)) && index < last;
+                if detail == Detail::Final && earlier {
+                    turn.hide(1, 0);
+                } else {
+                    turn.add(&entry.event);
+                }
             }
             let stamp = first_stamp(entries);
             let Some(text) = turn.finish(number, &stamp) else {

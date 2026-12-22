@@ -318,7 +318,7 @@ fn transcript_record(line: &str, detail: Detail) -> Option<Map<String, Value>> {
     json::select_record(
         line,
         match detail {
-            Detail::Messages => {
+            Detail::Final | Detail::Messages => {
                 |kind, key| filter(kind, key, |_, key| content_of(key, block_field_of_messages))
             }
             Detail::Dialogue | Detail::Tools | Detail::Full => {
@@ -823,7 +823,7 @@ fn typed(text: &str, is_meta: bool, detail: Detail) -> Option<Event> {
         LazyLock::new(|| Regex::new(r"(?s)<command-args>(.*?)</command-args>").unwrap());
     let stripped = trim_start(text);
     if stripped.starts_with("[Request interrupted") {
-        return Some(Event::note(stripped, Detail::Messages));
+        return Some(Event::note(stripped, Detail::Final));
     }
     if is_meta {
         return Some(Event::note(text, Detail::Full));

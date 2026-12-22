@@ -159,6 +159,7 @@ Exit codes for `search`:
 
 | You need | Add |
 |---|---|
+| Each request and the report that answered it | `--detail final` |
 | What was said, without individual tool calls | `--detail messages` |
 | What was said, plus one line per tool call (the default) | `--detail dialogue` |
 | The first 600 characters of each tool output as well | `--detail tools` |
@@ -169,7 +170,9 @@ Exit codes for `search`:
 | The transcript in a file you choose | `--out <path>` |
 
 Choose the detail level with `--detail` instead of filtering the output with
-`grep`.
+`grep`. To read how a turn ended, use `--detail final` rather than cutting the
+output with `tail -N`: a report usually opens with its conclusion, and a guessed
+number of lines drops exactly that part.
 
 The default, `--detail dialogue`, shows what the user and the agent said plus
 one line per tool call (`- → Bash: cargo test  (output 3,812 chars, not shown)`;
@@ -183,11 +186,19 @@ a summary, or pick up a handover from a long tool-heavy session — use
 summary starts, compactions, and interruptions) and collapses each run of tool
 calls into one count line (`- → 7 tool calls, not shown`, or `1 tool call`).
 
+`--detail final` goes one step further: for each turn it keeps the user message,
+those notes, and what the agent said last, and counts the rest
+(`- → 5 messages and 29 tool calls, not shown`). Use it to pick up the result of
+a turn. A count line after the last message means the agent went on working after
+it, so the turn may be unfinished. Use `--detail messages` when you need how the
+agent got there.
+
 Go deeper only where the task needs the evidence itself, and narrow it to the
 turns that matter (`--turns` takes `N`, `A-B`, `A-` for turn `A` through the
 end, or `-B` for turns `1` through `B`):
 
 ```bash
+session-reader "<reference>" --turns 12 --detail final      # the request and the final report of turn 12
 session-reader "<reference>" --detail messages              # messages and tool-call counts only
 session-reader "<reference>" --turns 12-                    # turn 12 through the end
 session-reader "<reference>" --turns -5                     # turns 1 through 5

@@ -30,7 +30,7 @@ python3 skills/session-reader/scripts/session_reader.py <COMMAND> [OPTIONS]
 |---|---|---|
 | `--tool <TOOL>` | なし | 対象を1つのツールに限定（`claude`、`codex`、`antigravity`） |
 | `--all` | オフ | Codexのサブエージェントのスレッドを検索・一覧に含める |
-| `--detail <DETAIL>` | `dialogue` | 出力の詳細度（`messages`、`dialogue`、`tools`、`full`） |
+| `--detail <DETAIL>` | `dialogue` | 出力の詳細度（`final`、`messages`、`dialogue`、`tools`、`full`） |
 | `--turns <SPEC>` | なし | 表示するターンを `N`、`A-B`、`A-`、`-B` で指定（`--tail` より優先） |
 | `--tail <N>` | `0` | 末尾の `N` ターンだけを表示（`0` で無効） |
 | `--out <PATH>` | なし | トランスクリプトを `<PATH>` に書き出して索引を表示。読み込み元のログや3ツールの管理ファイルは上書きしない |
@@ -78,6 +78,7 @@ python3 skills/session-reader/scripts/session_reader.py <COMMAND> [OPTIONS]
 
 | 段階 | 出力される内容 |
 |---|---|
+| `final` | ターンごとのユーザーの発言、`messages` と同じ注記、アシスタントの最後の発言（直前のツール呼び出しより後の発言すべて）。それ以外は件数だけ（`- → N messages and M tool calls, not shown`） |
 | `messages` | ユーザーとアシスタントの発言本文、要約開始・圧縮・中断の注記、連続したツール呼び出しの件数（`- → N tool calls, not shown`） |
 | `dialogue` | 発言本文に加え、ツール呼び出しごとの1行要約（ツール名・主要引数・出力文字数・記録されていれば非0の終了コード）（既定） |
 | `tools` | `dialogue` に加え、各ツール出力の先頭600文字と主なハーネス注記 |

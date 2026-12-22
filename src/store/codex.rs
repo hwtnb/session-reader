@@ -170,7 +170,9 @@ fn transcript_record(line: &str, detail: Detail) -> Option<Map<String, Value>> {
     json::select_record(
         line,
         match detail {
-            Detail::Messages => |kind, key| filter(kind, key, item_field_of_messages),
+            Detail::Final | Detail::Messages => {
+                |kind, key| filter(kind, key, item_field_of_messages)
+            }
             Detail::Dialogue | Detail::Tools | Detail::Full => {
                 |kind, key| filter(kind, key, item_field)
             }
@@ -314,7 +316,7 @@ fn events(kind: &str, payload: Option<&Value>, detail: Detail) -> Vec<Event> {
         let reason = text_or(fields, "reason", "interrupted");
         events.push(Event::note(
             format!("turn aborted ({reason})"),
-            Detail::Messages,
+            Detail::Final,
         ));
     }
     if kind != "response_item" {

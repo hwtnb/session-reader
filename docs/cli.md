@@ -30,7 +30,7 @@ Passing a bare reference with no subcommand is treated as `show <REF>`, except f
 |---|---|---|
 | `--tool <TOOL>` | none | Limit lookup to one tool (`claude`, `codex`, `antigravity`) |
 | `--all` | off | Include Codex subagent threads in searches and lists |
-| `--detail <DETAIL>` | `dialogue` | Output detail level (`messages`, `dialogue`, `tools`, `full`) |
+| `--detail <DETAIL>` | `dialogue` | Output detail level (`final`, `messages`, `dialogue`, `tools`, `full`) |
 | `--turns <SPEC>` | none | Show only turns `N`, `A-B`, `A-`, or `-B` (takes precedence over `--tail`) |
 | `--tail <N>` | `0` | Show only the last `N` turns (`0` disables) |
 | `--out <PATH>` | none | Write the transcript to `<PATH>` and print an index; refuses to overwrite the source transcript or any file kept by the three tools |
@@ -78,6 +78,7 @@ Passing a bare reference with no subcommand is treated as `show <REF>`, except f
 
 | Level | Included content |
 |---|---|
+| `final` | For each turn, the user message, the same notes as `messages`, and the assistant's last message (everything said since the tool call before it); the rest is counted (`- → N messages and M tool calls, not shown`) |
 | `messages` | User and assistant messages, notes for summary starts / compactions / interruptions, and per-run tool-call counts (`- → N tool calls, not shown`) |
 | `dialogue` | Messages plus one line per tool call with tool name, salient argument, output length, and non-zero exit code when recorded (default) |
 | `tools` | `dialogue` plus up to 600 characters of each tool output and notable harness notes |

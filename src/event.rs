@@ -22,6 +22,8 @@ const NOTE_SUMMARY: usize = 300;
 /// How much of a session is shown. Each level adds to the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Detail {
+    /// Each request and the last message of its answer
+    Final,
     /// Messages and a count of tool calls
     Messages,
     /// Messages and one line per tool call
@@ -35,6 +37,7 @@ pub enum Detail {
 impl Detail {
     pub fn as_str(self) -> &'static str {
         match self {
+            Detail::Final => "final",
             Detail::Messages => "messages",
             Detail::Dialogue => "dialogue",
             Detail::Tools => "tools",
@@ -46,7 +49,9 @@ impl Detail {
     pub fn summarized(self, text: &str) -> String {
         match self {
             Detail::Full => text.to_string(),
-            Detail::Messages | Detail::Dialogue | Detail::Tools => one_line(text, NOTE_SUMMARY),
+            Detail::Final | Detail::Messages | Detail::Dialogue | Detail::Tools => {
+                one_line(text, NOTE_SUMMARY)
+            }
         }
     }
 }
@@ -76,7 +81,7 @@ impl Event {
     pub fn compacted() -> Self {
         Event::note(
             "context compacted here; earlier turns above remain in this transcript",
-            Detail::Messages,
+            Detail::Final,
         )
     }
 
@@ -85,7 +90,7 @@ impl Event {
     pub fn starts_from_summary() -> Self {
         Event::note(
             "this transcript starts from a summary; the earlier turns are not in this file",
-            Detail::Messages,
+            Detail::Final,
         )
     }
 
@@ -112,8 +117,8 @@ pub struct Call {
     pub name: String,
     /// What its result refers to it by.
     pub id: Option<String>,
-    /// One line that identifies it: its most telling argument. Messages,
-    /// which only count calls, have none.
+    /// One line that identifies it: its most telling argument. None below
+    /// `Detail::Dialogue`, where calls are only counted.
     pub summary: Option<String>,
     /// The complete input, kept at full detail only.
     pub input: Option<String>,
@@ -133,7 +138,7 @@ impl Call {
         Self {
             name,
             id: some_id(id),
-            summary: (detail != Detail::Messages).then(|| summarize_input(input)),
+            summary: (detail >= Detail::Dialogue).then(|| summarize_input(input)),
             input: (detail == Detail::Full)
                 .then(complete)
                 .filter(|complete| !complete.is_empty()),
@@ -145,8 +150,8 @@ impl Call {
 pub struct ToolResult {
     /// The call it answers.
     pub call: Option<String>,
-    /// What the tool gave back. Messages have none: there, results only
-    /// mark where turns end, so the output is not even decoded.
+    /// What the tool gave back. None below `Detail::Dialogue`: there, results
+    /// only mark where turns end, so the output is not even decoded.
     pub output: Option<Output>,
 }
 
@@ -159,7 +164,7 @@ impl ToolResult {
     ) -> Self {
         Self {
             call: some_id(call),
-            output: (detail != Detail::Messages).then(|| {
+            output: (detail >= Detail::Dialogue).then(|| {
                 let (text, exit_code) = decode();
                 Output::new(&text, exit_code, detail)
             }),
@@ -182,7 +187,7 @@ impl Output {
         Self {
             chars: char_len(text),
             text: match detail {
-                Detail::Messages | Detail::Dialogue => None,
+                Detail::Final | Detail::Messages | Detail::Dialogue => None,
                 Detail::Tools => Some(take_chars(text, RESULT_EXCERPT).to_string()),
                 Detail::Full => Some(text.to_string()),
             },

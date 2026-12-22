@@ -41,7 +41,7 @@ ID_PREFIX_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f-]*)?", re.I)
 SCHEME_TOOL = {"codex": "codex", "claude": "claude", "antigravity": "antigravity", "gemini": "antigravity"}
 
 EXIT_ERROR, EXIT_AMBIGUOUS, EXIT_NOT_FOUND = 1, 2, 3
-DETAIL_LEVEL = {"messages": 0, "dialogue": 0, "tools": 1, "full": 2}
+DETAIL_LEVEL = {"final": 0, "messages": 0, "dialogue": 0, "tools": 1, "full": 2}
 RESULT_EXCERPT = 600
 CALL_SUMMARY = 200
 VERSION = "0.4.1"  # keep in step with Cargo.toml
@@ -1054,7 +1054,7 @@ class Ev:
     name: str = ""  # tool name, for calls
     call_id: str = ""
     size: int = 0  # full length of a result, kept even when its text is not
-    level: int = 0  # visibility: 0 messages/dialogue, 1 tools, 2 full
+    level: int = 0  # visibility: 0 final/messages/dialogue, 1 tools, 2 full
     raw: str = ""  # complete call input, kept at full detail only
     exit_code: object = None  # of a result, when the transcript records one
 
@@ -1594,6 +1594,14 @@ def split_turns(events):
     return turns
 
 
+def last_message(events):
+    """Where the assistant's last message in a turn starts. A message can be
+    recorded in pieces, so this is everything said since the tool call before
+    it."""
+    said = max((i for i, e in enumerate(events) if e.kind == "assistant"), default=0)
+    return max((i + 1 for i, e in enumerate(events[:said]) if e.kind == "call"), default=0)
+
+
 def fence(text, indent=""):
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     ticks = "`" * max(3, longest + 1)
@@ -1605,7 +1613,16 @@ def render_turn(number, events, detail, results, called):
     level = DETAIL_LEVEL[detail]
     blocks = []  # (kind, text); adjacent "call" blocks join without a blank line
     role = None
-    for event in events:
+
+    def hide(messages, calls):
+        """Count something the assistant did, with what was counted just before."""
+        if blocks[-1][0] == "hidden":
+            messages, calls = messages + blocks[-1][1][0], calls + blocks[-1][1][1]
+            blocks.pop()
+        blocks.append(("hidden", (messages, calls)))
+
+    last = last_message(events)
+    for position, event in enumerate(events):
         if event.level > level:
             continue
         if event.kind == "result":
@@ -1625,11 +1642,8 @@ def render_turn(number, events, detail, results, called):
         if event.kind == "thinking":
             blocks.append(("text", "> [thinking] " + event.text.strip().replace("\n", "\n> ")))
         elif event.kind == "call":
-            if detail == "messages":
-                if blocks and blocks[-1][0] == "count":
-                    blocks[-1] = ("count", blocks[-1][1] + 1)
-                else:
-                    blocks.append(("count", 1))
+            if detail in ("final", "messages"):
+                hide(0, 1)
                 continue
             line = "- → %s: %s" % (event.name, event.text)
             result = results.get(event.call_id) if event.call_id else None
@@ -1649,6 +1663,8 @@ def render_turn(number, events, detail, results, called):
             if result is not None and result.exit_code is not None:
                 line += "\n  [exit code %d]" % result.exit_code
             blocks.append(("text", line))
+        elif detail == "final" and event.kind == "assistant" and position < last:
+            hide(1, 0)
         else:
             blocks.append(("text", event.text.strip("\n")))
     if not blocks:
@@ -1658,8 +1674,10 @@ def render_turn(number, events, detail, results, called):
     out = title + (" — " + stamp if stamp else "")
     previous = "text"
     for kind, text in blocks:
-        if kind == "count":
-            text = "- → %s tool %s, not shown" % (format(text, ","), "call" if text == 1 else "calls")
+        if kind == "hidden":
+            counted = ["%s %s%s" % (format(count, ","), noun, "" if count == 1 else "s")
+                       for count, noun in zip(text, ("message", "tool call")) if count]
+            text = "- → %s, not shown" % " and ".join(counted)
         out += ("\n" if kind == "call" and previous == "call" else "\n\n") + text
         previous = kind
     return out
@@ -2231,7 +2249,8 @@ def build_parser():
     show.add_argument("ref", help="session id, local_<id>, deep link, transcript path, or session name")
     common(show)
     show.add_argument("--detail", action=Once, choices=tuple(DETAIL_LEVEL), default="dialogue",
-                      help="messages: messages and a count of tool calls; "
+                      help="final: each request and the last message of its answer; "
+                           "messages: messages and a count of tool calls; "
                            "dialogue: messages and one line per tool call (default); "
                            "tools: adds an excerpt of each tool output; full: everything, including thinking")
     show.add_argument("--turns", action=Once, default="", help="only turns N, A-B, A- or -B")

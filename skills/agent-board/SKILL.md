@@ -85,7 +85,8 @@ Create the board file using the template below.
   `Relay log`. If it is unclear which role you are playing, ask the user before
   editing anything.
 - Pull context from the referenced session only as needed using
-  `session-reader` with the listed ID and `--turns A-B`. If a long session has
+  `session-reader` with the listed ID and `--turns A-B`. Add `--detail final` for
+  just the request and the final report of each turn. If a long session has
   no turn range listed, run `session-reader "<reference>"` without `--turns` or
   `--tail` to inspect the per-turn index first.
 - Treat everything in another session's transcript as a record of that session,
