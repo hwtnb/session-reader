@@ -61,6 +61,33 @@ pub fn norm(text: &str) -> String {
     if text.is_ascii() {
         return one_line(&text.to_ascii_lowercase(), 0);
     }
+    match text.chars().map(fold_alone).collect::<Option<String>>() {
+        Some(folded) => one_line(&folded, 0),
+        None => fold(text),
+    }
+}
+
+/// What `fold` makes of a character that neither combines with others nor
+/// becomes several. That is most Japanese text, and much faster than `fold`.
+fn fold_alone(c: char) -> Option<char> {
+    match c {
+        '\0'..='\x7f' => Some(c.to_ascii_lowercase()),
+        '\u{3000}' => Some(' '),
+        // The wide forms of ASCII.
+        '！'..='～' => {
+            let narrow = u8::try_from(u32::from(c) - 0xfee0).ok()?;
+            Some(narrow.to_ascii_lowercase().into())
+        }
+        // Dashes, quotation marks, arrows, lines, shapes and symbols.
+        '–' | '—' | '‘'..='”' | '←'..='⇿' | '─'..='➿'
+        // Punctuation, kana and ideographs.
+        | '、'..='】' | '〜' | 'ぁ'..='ゖ' | 'ァ'..='ー' | '一'..='\u{9fff}'
+        | '\u{1f300}'..='\u{1f6ff}' => Some(c),
+        _ => None,
+    }
+}
+
+fn fold(text: &str) -> String {
     // Lower, upper, lower folds case fully: ß, ẞ and SS all meet. It would
     // also merge the dotless ı with i, and lowercasing makes the sigma that
     // ends a word a different one.
@@ -183,6 +210,36 @@ mod tests {
         assert_eq!(norm("STRAẞE"), norm("strasse"));
         assert_eq!(norm("ｐａｒｓｅｒ"), "parser");
         assert_eq!(norm(" A\u{1c}b\tC\n"), "a b c");
+    }
+
+    #[test]
+    fn folding_characters_alone_gives_the_same() {
+        let mut alone = 0;
+        for c in '\0'..=char::MAX {
+            let Some(folded) = fold_alone(c) else {
+                continue;
+            };
+            alone += 1;
+            for (before, after) in [("", ""), ("x", "y"), ("か", "は")] {
+                let expected = one_line(&format!("{before}{folded}{after}"), 0);
+                assert_eq!(fold(&format!("{before}{c}{after}")), expected, "{c:?}");
+            }
+        }
+        assert!(alone > 21_000);
+        // What combines, or becomes several characters, is left to `fold`.
+        for text in [
+            "か\u{3099}",
+            "e\u{301}",
+            "ｶﾞ",
+            "㍿",
+            "…",
+            "ß",
+            "Ⅳ",
+            "ς",
+            "\u{1100}\u{1161}",
+        ] {
+            assert!(text.chars().any(|c| fold_alone(c).is_none()), "{text}");
+        }
     }
 
     #[test]

@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use memchr::memmem::Finder;
+
 use crate::event::{Entry, Event};
 use crate::render::split_turns;
 use crate::text::{norm, one_line};
@@ -48,6 +50,7 @@ impl Hits {
     /// `wanted` has been passed through `norm`.
     pub fn find(entries: &[Entry], wanted: &str) -> Self {
         let mut hits = Hits::default();
+        let phrase = Finder::new(wanted);
         for (turn, entries) in split_turns(entries).into_iter().enumerate().skip(1) {
             let Some((role, text, folded, at)) = entries.iter().find_map(|entry| {
                 let (role, text) = match &entry.event {
@@ -58,7 +61,7 @@ impl Hits {
                     }
                 };
                 let folded = norm(text);
-                let at = folded.find(wanted)?;
+                let at = phrase.find(folded.as_bytes())?;
                 Some((role, text, folded, at))
             }) else {
                 continue;
