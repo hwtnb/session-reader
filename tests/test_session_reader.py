@@ -2417,6 +2417,19 @@ class ValueTests(StoreFixture):
         self.assertEqual(code, 0, err)
         self.assertEqual([s["id"] for s in json.loads(out)], [ids[2], ids[3], ids[1], ids[0]])
 
+    def test_a_column_named_rowid_does_not_change_which_thread_an_id_finds(self):
+        ids = ["01a2025a-0000-7000-8000-00000000060%d" % number for number in range(2)]
+        for column, value in (("rowid", 7), ("RowID", None)):
+            with self.subTest(column=column), tempfile.TemporaryDirectory(dir=self.root) as home:
+                con = sqlite3.connect(os.path.join(home, "state_5.sqlite"))
+                con.execute("create table threads (id text primary key, rollout_path text, %s integer)" % column)
+                con.executemany("insert into threads values (?, '', ?)", [(sid, value) for sid in ids])
+                con.commit()
+                con.close()
+                with mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+                    code, out, err = self.run_cli("resolve", ids[0], "--tool", "codex", "--json")
+                self.assertEqual([s["id"] for s in json.loads(out)["sessions"]], [ids[0]], err)
+
     def test_a_saved_slice_is_named_by_its_turns_not_their_spelling(self):
         names = set()
         for spelling in ("1-2", "01-002"):

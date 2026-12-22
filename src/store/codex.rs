@@ -643,13 +643,22 @@ impl Codex {
             con.prepare(&sql)?
         } else {
             args.push(format!("{}%", query.id_prefix.to_lowercase()));
-            // An index holds the ids and is much smaller than the table,
-            // whose rows hold messages. The order is the table's either way.
-            con.prepare(&format!(
-                "{sql} where rowid in (select rowid from threads where id like ?)"
-            ))
-            // A table can be without row ids.
-            .or_else(|_| con.prepare(&format!("{sql} where id like ?")))?
+            let plain = format!("{sql} where id like ?");
+            // A column of that name would stand for something else.
+            if columns
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("rowid"))
+            {
+                con.prepare(&plain)?
+            } else {
+                // An index holds the ids and is much smaller than the table,
+                // whose rows hold messages. The order is the table's either way.
+                con.prepare(&format!(
+                    "{sql} where rowid in (select rowid from threads where id like ?)"
+                ))
+                // A table can be without row ids.
+                .or_else(|_| con.prepare(&plain))?
+            }
         };
         let mut rows = statement.query(rusqlite::params_from_iter(args))?;
         let mut sessions = Vec::new();
