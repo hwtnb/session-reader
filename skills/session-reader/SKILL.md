@@ -195,12 +195,13 @@ calls into one count line (`- → 7 tool calls, not shown`, or `1 tool call`).
 `--detail final` goes one step further: for each turn it keeps the user message,
 those notes, and what the agent said last, and counts the rest
 (`- → 5 messages and 29 tool calls, not shown`). A report can be followed by more
-work in the same turn, for example when a background task ends; such a report is
-kept too, so read all the messages shown and not only the last. Use it to pick up
-the result of a turn. A count line after the last message means the agent went on
-working after it, so the turn may be unfinished. Use `--detail messages` when you
-need how the agent got there, or when the command rejects `final` as an invalid
-value (it is older than this skill).
+work in the same turn, for example when a background task ends or another thread
+sends a request; such a report is kept too, so read all the messages shown and
+not only the last. Use it to pick up the result of a turn. A count line after the
+last message means the agent went on working after it, so the turn may be
+unfinished. Use `--detail messages` when you need how the agent got there, or
+when the command rejects `final` as an invalid value (it is older than this
+skill).
 
 Go deeper only where the task needs the evidence itself, and narrow it to the
 turns that matter (`--turns` takes `N`, `A-B`, `A-` for turn `A` through the

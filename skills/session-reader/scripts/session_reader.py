@@ -1594,17 +1594,17 @@ def split_turns(events):
     return turns
 
 
-def closing_messages(events):
+def closing_messages(events, called):
     """Positions of the messages the assistant ended on: its last one, and any
-    other that a note comes right after. Such a note, as when a background task
-    ends, sets the assistant to work again after its report. A message can be
-    recorded in pieces, so each is everything said since the tool call before
-    it."""
+    other that a note or a result of no call comes right after. Those set the
+    assistant to work again after its report, as when a background task ends or
+    another thread sends a request. A message can be recorded in pieces, so
+    each is everything said since the tool call before it."""
     closing = set()
     ends_here, in_message, found = True, False, False
     for position in range(len(events) - 1, -1, -1):
         kind = events[position].kind
-        if kind == "note":
+        if kind == "note" or kind == "result" and events[position].call_id not in called:
             ends_here = True
         elif kind == "assistant":
             in_message = in_message or ends_here
@@ -1637,7 +1637,7 @@ def render_turn(number, events, detail, results, called):
             blocks.pop()
         blocks.append(("hidden", (messages, calls)))
 
-    closing = closing_messages(events)
+    closing = closing_messages(events, called)
     for position, event in enumerate(events):
         if event.level > level:
             continue

@@ -929,6 +929,13 @@ class MessageAndIndexTests(StoreFixture):
             ("codex", [said("user", "request"), said("assistant", "looking"), codex_call, said("assistant", "Do not merge."),
                        item(type="agent_message", content=[{"type": "text", "text": "worker finished"}]),
                        said("assistant", "checking"), codex_call, said("assistant", "Lint passed too.")]),
+            # What another thread asks is recorded as a result of no call.
+            ("codex", [said("user", "request"), said("assistant", "looking"), codex_call,
+                       item(type="function_call_output", call_id="c", output="found"), said("assistant", "Do not merge."),
+                       item(type="function_call_output", name="send_message_to_thread", output="<codex_delegation>more"),
+                       # The result of a call does not end an answer.
+                       said("assistant", "checking"), item(type="function_call_output", call_id="c", output="ok"),
+                       codex_call, said("assistant", "Lint passed too.")]),
             ("antigravity", [step("USER_INPUT", "request"), step("PLANNER_RESPONSE", "looking", "shell"),
                              step("PLANNER_RESPONSE", "Do not merge."), step("SYSTEM_MESSAGE", "task finished"),
                              step("PLANNER_RESPONSE", "checking", "shell"), step("PLANNER_RESPONSE", "Lint passed too.")]),

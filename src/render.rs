@@ -134,18 +134,20 @@ pub fn split_turns(entries: &[Entry]) -> Vec<&[Entry]> {
 }
 
 /// Which entries of a turn are the messages the assistant ended on: its last
-/// one, and any other that a note comes right after. Such a note, as when a
-/// background task ends, sets the assistant to work again after its report. A
-/// message can be recorded in pieces, so each is everything said since the
-/// tool call before it.
-fn closing_messages(entries: &[Entry]) -> Vec<bool> {
+/// one, and any other that a note or a result of no call comes right after.
+/// Those set the assistant to work again after its report, as when a
+/// background task ends or another thread sends a request. A message can be
+/// recorded in pieces, so each is everything said since the tool call before
+/// it.
+fn closing_messages(entries: &[Entry], results: &Results) -> Vec<bool> {
     let mut closing = vec![false; entries.len()];
     let mut ends_here = true;
     let mut in_message = false;
     let mut found = false;
     for (entry, closing) in entries.iter().zip(&mut closing).rev() {
-        match entry.event {
+        match &entry.event {
             Event::Note { .. } => ends_here = true,
+            Event::Result(result) if !results.shown_with_call(result) => ends_here = true,
             Event::Assistant(_) => {
                 in_message |= ends_here;
                 ends_here = false;
@@ -470,7 +472,7 @@ impl Document {
                 blocks: Vec::new(),
                 role: None,
             };
-            for (entry, closing) in entries.iter().zip(closing_messages(entries)) {
+            for (entry, closing) in entries.iter().zip(closing_messages(entries, &results)) {
                 let progress = matches!(entry.event, Event::Assistant(_)) && !closing;
                 if detail == Detail::Final && progress {
                     turn.hide(1, 0);

@@ -78,7 +78,7 @@ Passing a bare reference with no subcommand is treated as `show <REF>`, except f
 
 | Level | Included content |
 |---|---|
-| `final` | For each turn, the user message, the same notes as `messages`, the assistant's last message, and any message that a notice such as a finished background task came right after (each is everything said since the tool call before it); the rest is counted (`- → N messages and M tool calls, not shown`) |
+| `final` | For each turn, the user message, the same notes as `messages`, the assistant's last message, and any message that a finished background task, a request from another thread or the like came right after (each is everything said since the tool call before it); the rest is counted (`- → N messages and M tool calls, not shown`) |
 | `messages` | User and assistant messages, notes for summary starts / compactions / interruptions, and per-run tool-call counts (`- → N tool calls, not shown`) |
 | `dialogue` | Messages plus one line per tool call with tool name, salient argument, output length, and non-zero exit code when recorded (default) |
 | `tools` | `dialogue` plus up to 600 characters of each tool output and notable harness notes |
