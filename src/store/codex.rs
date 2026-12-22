@@ -1,5 +1,6 @@
 //! Codex: an SQLite index of threads, and one or more rollout files each.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -14,10 +15,10 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::event::{
-    Call, Conversation, Detail, Earlier, Entry, Event, ToolResult, flatten_content,
+    Call, Conversation, Detail, Earlier, Entry, Event, ToolResult, content_field, flatten_content,
 };
 use crate::files::{Blocked, env_or, glob, home, is_file, modified};
-use crate::json::{self, as_text, is_set, str_field, text_or};
+use crate::json::{self, Filter, Want, as_text, is_set, str_field, text_or};
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session};
 use crate::text::{dedupe, is_space, one_line, trim, trim_start};
@@ -109,10 +110,10 @@ fn opens_with_tag(text: &str, names: &[&str]) -> bool {
 }
 
 /// (text, exit code) of a tool output in any of its recorded shapes.
-fn output(output: Option<&Value>) -> (String, Option<i64>) {
+fn output(output: Option<&Value>) -> (Cow<'_, str>, Option<i64>) {
     let text = match output {
-        Some(Value::Array(_)) => flatten_content(output),
-        Some(value @ Value::Object(_)) => json::compact(value),
+        Some(Value::Array(_)) => flatten_content(output).into(),
+        Some(value @ Value::Object(_)) => json::compact(value).into(),
         Some(Value::String(text)) => {
             if text.starts_with('{')
                 && let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(text)
@@ -122,12 +123,12 @@ fn output(output: Option<&Value>) -> (String, Option<i64>) {
                     .get("metadata")
                     .and_then(|metadata| metadata.get("exit_code"))
                     .and_then(Value::as_i64);
-                return (inner.to_string(), code);
+                return (inner.to_string().into(), code);
             }
-            text.clone()
+            text.into()
         }
-        Some(Value::Null) | None => String::new(),
-        Some(other @ (Value::Bool(_) | Value::Number(_))) => as_text(other),
+        Some(Value::Null) | None => "".into(),
+        Some(other @ (Value::Bool(_) | Value::Number(_))) => as_text(other).into(),
     };
     (text, None)
 }
@@ -156,15 +157,73 @@ enum Base {
 }
 
 /// Even a record without events may set a boundary of the shared history.
-fn transcript_record(line: &str) -> Option<Map<String, Value>> {
-    json::select_record(line, |kind, key| match key {
-        "ordinal" | "timestamp" => true,
-        "payload" => matches!(
-            kind,
-            None | Some("session_meta" | "response_item" | "event_msg")
-        ),
-        _ => false,
-    })
+fn transcript_record(line: &str, detail: Detail) -> Option<Map<String, Value>> {
+    fn filter(kind: Option<&str>, key: &str, item: Filter) -> Want {
+        match (key, kind) {
+            ("ordinal" | "timestamp", _) | ("payload", None) => Want::Whole,
+            ("payload", Some("session_meta")) => Want::Fields(meta_field),
+            ("payload", Some("event_msg")) => Want::Fields(event_field),
+            ("payload", Some("response_item")) => Want::Fields(item),
+            _ => Want::Nothing,
+        }
+    }
+    json::select_record(
+        line,
+        match detail {
+            Detail::Messages => |kind, key| filter(kind, key, item_field_of_messages),
+            Detail::Dialogue | Detail::Tools | Detail::Full => {
+                |kind, key| filter(kind, key, item_field)
+            }
+        },
+    )
+}
+
+fn only(wanted: bool) -> Want {
+    if wanted { Want::Whole } else { Want::Nothing }
+}
+
+fn meta_field(_: Option<&str>, key: &str) -> Want {
+    only(key == "history_base")
+}
+
+fn event_field(_: Option<&str>, key: &str) -> Want {
+    only(key == "reason")
+}
+
+/// The fields `events` reads of an item. What is left out is large: encrypted
+/// reasoning, and images.
+fn item_field(kind: Option<&str>, key: &str) -> Want {
+    match kind {
+        Some("message") => match key {
+            "content" => Want::Items(content_field),
+            _ => only(key == "role"),
+        },
+        Some("reasoning") => match key {
+            "summary" | "content" => Want::Items(content_field),
+            _ => Want::Nothing,
+        },
+        Some("function_call" | "custom_tool_call" | "local_shell_call") => only(matches!(
+            key,
+            "name" | "call_id" | "arguments" | "input" | "action"
+        )),
+        Some(kind) if kind.ends_with("_output") => match key {
+            "output" => Want::Items(content_field),
+            _ => only(key == "call_id"),
+        },
+        // Of the other calls, the whole item can be shown.
+        _ => Want::Whole,
+    }
+}
+
+/// Messages only count the calls and their results.
+fn item_field_of_messages(kind: Option<&str>, key: &str) -> Want {
+    match kind {
+        Some("function_call" | "custom_tool_call" | "local_shell_call") => {
+            only(matches!(key, "name" | "call_id"))
+        }
+        Some(kind) if kind.ends_with("_output") => only(key == "call_id"),
+        _ => item_field(kind, key),
+    }
 }
 
 impl Log {
@@ -178,7 +237,7 @@ impl Log {
         };
         let mut seen_meta = false;
         let mut lines = JsonLines::open(path)?;
-        while let Some(record) = lines.next_with(transcript_record) {
+        while let Some(record) = lines.next_with(|line| transcript_record(line, detail)) {
             let record = record?;
             if let Some(ordinal) = record.get("ordinal").and_then(Value::as_u64) {
                 log.next_ordinal = ordinal.saturating_add(1);

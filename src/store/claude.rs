@@ -14,10 +14,10 @@ use serde_json::{Map, Value, json};
 use super::{Kept, Listed, Older, Query, Store, UUID_RE, Window, session_from_path};
 use crate::error::{Error, Result};
 use crate::event::{
-    Call, Conversation, Detail, Elsewhere, Entry, Event, ToolResult, flatten_content,
+    Call, Conversation, Detail, Elsewhere, Entry, Event, ToolResult, content_field, flatten_content,
 };
 use crate::files::{Blocked, env_or, glob, home, is_file, too_many_open_files, try_modified};
-use crate::json::{is_set, parse_record, str_field, text_or};
+use crate::json::{self, Filter, Want, is_set, parse_record, str_field, text_or};
 use crate::lines::JsonLines;
 use crate::session::{Origin, Session};
 use crate::text::{dedupe, one_line, trim, trim_start};
@@ -285,14 +285,59 @@ fn continued_from(record: &Map<String, Value>, own_id: &str) -> Option<String> {
 }
 
 /// Listing metadata such as title and cwd is read separately.
-fn transcript_record(line: &str) -> Option<Map<String, Value>> {
-    crate::json::select_record(line, |kind, key| match key {
-        "sessions" => matches!(kind, None | Some("derived-from")),
-        "message" | "timestamp" | "isSidechain" | "isCompactSummary" | "isMeta" => {
-            matches!(kind, None | Some("user" | "assistant"))
+fn transcript_record(line: &str, detail: Detail) -> Option<Map<String, Value>> {
+    fn filter(kind: Option<&str>, key: &str, message: Filter) -> Want {
+        match (key, kind) {
+            ("sessions", None | Some("derived-from")) => Want::Whole,
+            ("message", None | Some("user" | "assistant")) => Want::Fields(message),
+            (
+                "timestamp" | "isSidechain" | "isCompactSummary" | "isMeta",
+                None | Some("user" | "assistant"),
+            ) => Want::Whole,
+            _ => Want::Nothing,
         }
-        _ => false,
-    })
+    }
+    json::select_record(
+        line,
+        match detail {
+            Detail::Messages => {
+                |kind, key| filter(kind, key, |_, key| content_of(key, block_field_of_messages))
+            }
+            Detail::Dialogue | Detail::Tools | Detail::Full => {
+                |kind, key| filter(kind, key, |_, key| content_of(key, block_field))
+            }
+        },
+    )
+}
+
+fn content_of(key: &str, block: Filter) -> Want {
+    match key {
+        "content" => Want::Items(block),
+        _ => Want::Nothing,
+    }
+}
+
+/// The fields `said`, `received` and `flatten_content` read of a block. What
+/// is left out is large: images, and the signatures of thinking.
+fn block_field(kind: Option<&str>, key: &str) -> Want {
+    match (kind, key) {
+        (None, _)
+        | (Some("thinking"), "thinking")
+        | (Some("tool_use" | "server_tool_use"), "input" | "name" | "id")
+        | (Some("tool_result"), "tool_use_id") => Want::Whole,
+        (Some("tool_result"), "content") => Want::Items(content_field),
+        _ => content_field(kind, key),
+    }
+}
+
+/// Messages only count the calls and their results.
+fn block_field_of_messages(kind: Option<&str>, key: &str) -> Want {
+    match (kind, key) {
+        (Some("tool_use" | "server_tool_use"), "input") | (Some("tool_result"), "content") => {
+            Want::Nothing
+        }
+        _ => block_field(kind, key),
+    }
 }
 
 /// What a record of the conversation says, but for a summary of earlier
@@ -626,7 +671,7 @@ impl Store for Claude {
         let mut starts_from_summary = false;
         let mut opened = false;
         let mut lines = JsonLines::open(log)?;
-        while let Some(record) = lines.next_with(transcript_record) {
+        while let Some(record) = lines.next_with(|line| transcript_record(line, detail)) {
             let record = record?;
             let kind = str_field(&record, "type");
             // As in `went_on_from`, which reads no further than this.
@@ -727,7 +772,7 @@ fn received(block: &Map<String, Value>, is_meta: bool, detail: Detail) -> Option
         "tool_result" => Some(Event::Result(ToolResult::new(
             str_field(block, "tool_use_id"),
             detail,
-            || (flatten_content(block.get("content")), None),
+            || (flatten_content(block.get("content")).into(), None),
         ))),
         "image" => Some(Event::User("[image]".to_string())),
         _ => None,

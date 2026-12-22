@@ -268,7 +268,7 @@ impl Store for Antigravity {
                             Some(error) => format!("{content}\n[error] {}", as_text(error)),
                             None => content.to_string(),
                         };
-                        (output, None)
+                        (output.into(), None)
                     })));
                 }
                 _ if !trim(content).is_empty() => {

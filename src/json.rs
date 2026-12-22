@@ -141,50 +141,146 @@ pub fn parse_record(line: &str) -> Option<Map<String, Value>> {
     }
 }
 
-/// Read only the fields used by a transcript reader. Before the type is
-/// known the reader must keep any field it might need. Unusual records use
+/// How much of a value to build.
+pub enum Want {
+    Nothing,
+    Whole,
+    /// Of an object, the fields the filter picks; anything else whole.
+    Fields(Filter),
+    /// Of a list, only so much of each object in it; anything else whole.
+    Items(Filter),
+}
+
+/// How much of a field to build, by the `type` of its object and its name.
+/// Before the type is known, a filter must ask for all it might need. The
+/// `type` itself is always there.
+pub type Filter = fn(Option<&str>, &str) -> Want;
+
+/// Read only the fields used by a transcript reader. Unusual records use
 /// the ordinary parser, including its surrogate repair and last-key-wins rule.
-pub fn select_record(
-    line: &str,
-    keep: impl Fn(Option<&str>, &str) -> bool,
-) -> Option<Map<String, Value>> {
-    struct Fields<F>(F);
+pub fn select_record(line: &str, filter: Filter) -> Option<Map<String, Value>> {
+    select_fields(line, filter).or_else(|| parse_record(line))
+}
 
-    impl<'de, F: Fn(Option<&str>, &str) -> bool> Visitor<'de> for Fields<F> {
-        type Value = Map<String, Value>;
+/// The same, but nothing where the record is unusual.
+pub fn select_fields(text: &str, filter: Filter) -> Option<Map<String, Value>> {
+    let mut parser = serde_json::Deserializer::from_str(text);
+    let record = (&mut parser).deserialize_map(Fields(filter)).ok()?;
+    parser.end().is_ok().then_some(record)
+}
 
-        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("a transcript record")
+fn read_fields<'de, A: MapAccess<'de>>(
+    mut fields: A,
+    filter: Filter,
+) -> Result<Map<String, Value>, A::Error> {
+    let mut record = Map::new();
+    while let Some(key) = fields.next_key::<&str>()? {
+        let kind = record.get("type").and_then(Value::as_str);
+        if key == "type" {
+            let next: String = fields.next_value()?;
+            if kind.is_some_and(|kind| kind != next) {
+                return Err(de::Error::duplicate_field("type"));
+            }
+            record.insert(key.to_owned(), Value::String(next));
+            continue;
         }
+        let value = match filter(kind, key) {
+            Want::Nothing => {
+                fields.next_value_seed(Discard)?;
+                continue;
+            }
+            Want::Whole => fields.next_value()?,
+            Want::Fields(filter) => fields.next_value_seed(Part::Fields(filter))?,
+            Want::Items(filter) => fields.next_value_seed(Part::Items(filter))?,
+        };
+        record.insert(key.to_owned(), value);
+    }
+    Ok(record)
+}
 
-        fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
-            let mut record = Map::new();
-            while let Some(key) = fields.next_key::<&str>()? {
-                let kind = record.get("type").and_then(Value::as_str);
-                if key == "type" {
-                    let next: String = fields.next_value()?;
-                    if kind.is_some_and(|kind| kind != next) {
-                        return Err(de::Error::duplicate_field("type"));
-                    }
-                    record.insert(key.to_owned(), Value::String(next));
-                } else if (self.0)(kind, key) {
-                    record.insert(key.to_owned(), fields.next_value()?);
-                } else {
-                    fields.next_value_seed(Discard)?;
+struct Fields(Filter);
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("a transcript record")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Self::Value, A::Error> {
+        read_fields(fields, self.0)
+    }
+}
+
+/// Builds the same as Value, but for the fields a filter leaves out.
+enum Part {
+    Fields(Filter),
+    Items(Filter),
+}
+
+impl<'de> DeserializeSeed<'de> for Part {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, parser: D) -> Result<Value, D::Error> {
+        parser.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Part {
+    type Value = Value;
+
+    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, flag: bool) -> Result<Value, E> {
+        Ok(flag.into())
+    }
+
+    fn visit_i64<E>(self, number: i64) -> Result<Value, E> {
+        Ok(number.into())
+    }
+
+    fn visit_u64<E>(self, number: u64) -> Result<Value, E> {
+        Ok(number.into())
+    }
+
+    fn visit_f64<E>(self, number: f64) -> Result<Value, E> {
+        Ok(number.into())
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Value, E> {
+        Ok(text.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut list = Vec::new();
+        match self {
+            Part::Fields(_) => {
+                while let Some(item) = items.next_element()? {
+                    list.push(item);
                 }
             }
-            Ok(record)
+            Part::Items(filter) => {
+                while let Some(item) = items.next_element_seed(Part::Fields(filter))? {
+                    list.push(item);
+                }
+            }
         }
+        Ok(Value::Array(list))
     }
 
-    let mut parser = serde_json::Deserializer::from_str(line);
-    if let Ok(record) = (&mut parser).deserialize_map(Fields(keep))
-        && parser.end().is_ok()
-    {
-        return Some(record);
+    fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Value, A::Error> {
+        match self {
+            Part::Fields(filter) => read_fields(fields, filter),
+            Part::Items(_) => read_fields(fields, |_, _| Want::Whole),
+        }
+        .map(Value::Object)
     }
-    drop(parser);
-    parse_record(line)
 }
 
 /// Validate the same strings, numbers and nesting as Value, without building
@@ -248,17 +344,62 @@ impl<'de> Visitor<'de> for Discard {
 mod tests {
     use super::*;
 
+    fn ordinal(_: Option<&str>, key: &str) -> Want {
+        if key == "ordinal" {
+            Want::Whole
+        } else {
+            Want::Nothing
+        }
+    }
+
     #[test]
     fn an_escaped_key_in_a_discarded_object_keeps_the_record_selective() {
         let line = r#"{"data":{"p\u0061th":true},"ordinal":7}"#;
-        let record = select_record(line, |_, key| key == "ordinal").unwrap();
+        let record = select_record(line, ordinal).unwrap();
         assert_eq!(Value::Object(record), serde_json::json!({"ordinal": 7}));
+    }
+
+    #[test]
+    fn a_filter_reaches_into_objects_and_lists_and_leaves_the_rest_whole() {
+        fn outer(_: Option<&str>, key: &str) -> Want {
+            match key {
+                "payload" => Want::Fields(inner),
+                "content" => Want::Items(inner),
+                _ => Want::Nothing,
+            }
+        }
+        fn inner(kind: Option<&str>, key: &str) -> Want {
+            match (kind, key) {
+                (None, _) | (Some("a"), "keep") => Want::Whole,
+                _ => Want::Nothing,
+            }
+        }
+        for (line, expected) in [
+            (
+                r#"{"payload":{"early":1,"type":"a","keep":{"x":[1]},"drop":"y"},"other":2}"#,
+                r#"{"payload":{"early":1,"type":"a","keep":{"x":[1]}}}"#,
+            ),
+            (
+                r#"{"content":[{"type":"a","keep":1.5,"drop":2},"text",null,-3,[{"type":"a","drop":4}],{"type":"b","keep":5}]}"#,
+                r#"{"content":[{"type":"a","keep":1.5},"text",null,-3,[{"type":"a","drop":4}],{"type":"b"}]}"#,
+            ),
+            (
+                r#"{"payload":[{"type":"a","drop":1}],"content":{"type":"a","drop":true}}"#,
+                r#"{"payload":[{"type":"a","drop":1}],"content":{"type":"a","drop":true}}"#,
+            ),
+        ] {
+            let record = select_fields(line, outer).unwrap();
+            assert_eq!(Value::Object(record).to_string(), expected);
+        }
+        // A type that is not text is for the ordinary parser.
+        assert!(select_fields(r#"{"payload":{"type":1}}"#, outer).is_none());
+        assert!(select_record(r#"{"payload":{"type":1}}"#, outer).is_some());
     }
 
     #[test]
     fn repeating_the_same_type_does_not_restore_discarded_fields() {
         let line = r#"{"type":"progress","data":true,"type":"progress"}"#;
-        let record = select_record(line, |_, _| false).unwrap();
+        let record = select_record(line, |_, _| Want::Nothing).unwrap();
         assert_eq!(
             Value::Object(record),
             serde_json::json!({"type": "progress"})
@@ -271,7 +412,7 @@ mod tests {
         for payload in ["1e400", &too_deep] {
             let line = format!(r#"{{"ordinal":7,"payload":{payload}}}"#);
             assert!(parse_record(&line).is_none());
-            assert!(select_record(&line, |_, key| key == "ordinal").is_none());
+            assert!(select_record(&line, ordinal).is_none());
         }
     }
 

@@ -4,12 +4,13 @@
 // adding a variant shows each place that has to decide about it.
 #![warn(clippy::wildcard_enum_match_arm)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::json::{self, as_text, text_or};
+use crate::json::{self, Want, as_text, text_or};
 use crate::text::{char_len, one_line, take_chars};
 use crate::time::Time;
 
@@ -151,7 +152,11 @@ pub struct ToolResult {
 
 impl ToolResult {
     /// `decode` gives the output text and exit status.
-    pub fn new(call: &str, detail: Detail, decode: impl FnOnce() -> (String, Option<i64>)) -> Self {
+    pub fn new<'a>(
+        call: &str,
+        detail: Detail,
+        decode: impl FnOnce() -> (Cow<'a, str>, Option<i64>),
+    ) -> Self {
         Self {
             call: some_id(call),
             output: (detail != Detail::Messages).then(|| {
@@ -323,6 +328,15 @@ fn telling(picked: &Value) -> String {
     }
 }
 
+/// The fields `flatten_content` reads of a block.
+pub fn content_field(_: Option<&str>, key: &str) -> Want {
+    if matches!(key, "text" | "tool_name") {
+        Want::Whole
+    } else {
+        Want::Nothing
+    }
+}
+
 /// Text of a content value that may be a string or a list of typed blocks.
 pub fn flatten_content(content: Option<&Value>) -> String {
     let items = match content {
@@ -366,7 +380,7 @@ mod tests {
             ),
             (note(Detail::Dialogue), Detail::Dialogue),
             (
-                Event::Result(ToolResult::new("", Detail::Full, || (String::new(), None))),
+                Event::Result(ToolResult::new("", Detail::Full, || ("".into(), None))),
                 Detail::Tools,
             ),
             (note(Detail::Tools), Detail::Tools),
@@ -387,7 +401,7 @@ mod tests {
     #[test]
     fn text_is_kept_only_where_it_is_shown() {
         let long = "x".repeat(RESULT_EXCERPT + 50);
-        let output = |detail| ToolResult::new("id", detail, || (long.clone(), None)).output;
+        let output = |detail| ToolResult::new("id", detail, || (long.as_str().into(), None)).output;
         let kept = |detail| output(detail).and_then(|output| output.text.map(|text| text.len()));
         assert!(output(Detail::Messages).is_none());
         assert_eq!(kept(Detail::Dialogue), None);
